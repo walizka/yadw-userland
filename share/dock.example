@@ -3,9 +3,9 @@
 #   command "terminal" opens a terminal, "terminal:CMD" runs CMD in one, "yadw:APP" runs a yadwOS app
 #   (installed on first use). Apps whose program isn't installed stay hidden until it is.
 #   The window class (see `xprop WM_CLASS`) ties windows to their dock icon.
-#   The icon is a name from the icon theme (Papirus) or a path to an .svg / .png.
+#   The icon is a name from the icon theme (yadw, then Papirus) or a path to an .svg / .png.
 Files    | thunar             | Thunar      | org.xfce.thunar
-Terminal | terminal           | st-256color | utilities-terminal
+Terminal | terminal           | Yadw-term   | utilities-terminal
 Firefox  | firefox            | firefox     | firefox
 Matrix   | yadw:cmatrix       | Matrix      | yadw-matrix
 Snake    | yadw:snake         | Snake       | yadw-snake

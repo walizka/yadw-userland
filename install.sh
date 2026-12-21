@@ -12,10 +12,10 @@ R=${2:-/}
 R=${R%/}
 
 env ASSUME_ALWAYS_YES=yes pkg ${R:+-r "$R"} install -q \
-    xorg-minimal xinit xauth st cairo pango librsvg2-rust \
-    papirus-icon-theme adwaita-icon-theme noto-basic dejavu thunar
+    xorg-minimal xinit xauth st libXft cairo pango librsvg2-rust \
+    papirus-icon-theme adwaita-icon-theme noto-basic noto-sans-sc noto-emoji dejavu thunar
 
-[ -x de/yadwde ] && [ -x apps/yadw-about ] || make
+[ -x de/yadwde ] && [ -x apps/yadw-about ] && [ -x apps/yadw-term ] || make
 make install DESTDIR="$R"
 
 H=$(pw ${R:+-R "$R"} usershow "$U" | cut -d: -f9)

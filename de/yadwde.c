@@ -581,11 +581,11 @@ static int find_icon_path(const char *name, char *out, size_t n) {
         if (!access(out, R_OK)) return 1;
     }
     const char *bases[] = { "/usr/local/share/icons", "/usr/share/icons" };
-    const char *themes[] = { "Papirus", "Adwaita", "hicolor" };
+    const char *themes[] = { "yadw", "Papirus-Dark", "Papirus", "Adwaita", "hicolor" };
     const char *sizes[] = { "64x64", "scalable", "128x128", "96x96", "256x256", "48x48", "32x32", "24x24", "22x22", "16x16" };
     const char *cats[] = { "apps", "places", "devices", "categories", "mimetypes", "actions", "status" };
     for (int b = 0; b < 2; b++)
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < 5; t++) {
             snprintf(out, n, "%s/%s", bases[b], themes[t]);
             if (access(out, R_OK)) continue;
             for (int s = 0; s < 10; s++)
@@ -1109,7 +1109,7 @@ static void app_name(Client *c, char *out, size_t n) {
         if (pins[i].cls[0] && !strcasecmp(pins[i].cls, c->cls)) { snprintf(out, n, "%s", pins[i].name); return; }
     App *a = app_by_class(c->cls);
     if (a) { snprintf(out, n, "%s", a->name); return; }
-    if (!strncasecmp(c->cls, "st", 2) || !strcasecmp(c->cls, "xterm")) { snprintf(out, n, "Terminal"); return; }
+    if (!strncasecmp(c->cls, "st", 2) || !strcasecmp(c->cls, "xterm") || !strcasecmp(c->cls, "yadw-term")) { snprintf(out, n, "Terminal"); return; }
     snprintf(out, n, "%s", c->cls[0] ? c->cls : c->title[0] ? c->title : "App");
     out[0] = toupper((unsigned char)out[0]);
 }
@@ -1681,7 +1681,7 @@ static void load_pins(void) {
     }
     if (npins) return;
     add_pin("Files", "thunar", "Thunar", "org.xfce.thunar");
-    add_pin("Terminal", "terminal", "st-256color", "utilities-terminal");
+    add_pin("Terminal", "terminal", in_path("yadw-term") ? "Yadw-term" : "st-256color", "utilities-terminal");
     add_pin("Firefox", "firefox", "firefox", "firefox");
     add_pin("Matrix", "yadw:cmatrix", "Matrix", "yadw-matrix");
     add_pin("Snake", "yadw:snake", "Snake", "yadw-snake");
@@ -1823,66 +1823,171 @@ static void dock_click(double x) {
 }
 
 /* ---------------------------------------------------------------- wallpaper */
-static const struct { unsigned top, bot; struct { double x, y, r, a; unsigned c; } b[4]; } WALL[] = {
-    { 0x0a1622, 0x0c0f1c, { { .20, .28, .62, .55, 0x1fb5d6 }, { .84, .18, .50, .42, 0x6a3fc1 },
-                            { .62, 1.0, .72, .48, 0x1b4fd0 }, { .02, .98, .45, .32, 0x0f8c8c } } },
-    { 0x061a33, 0x020814, { { .30, .18, .70, .50, 0x2a7de1 }, { .86, .62, .52, .40, 0x14b8c4 },
-                            { .08, .92, .60, .42, 0x1d3f9e }, { .62, .02, .42, .28, 0x6fd3ff } } },
-    { 0x2a1030, 0x120818, { { .18, .82, .72, .55, 0xff7a45 }, { .82, .28, .62, .50, 0xd6336c },
-                            { .52, 1.0, .52, .40, 0xffb347 }, { .92, .92, .42, .35, 0x7b2ff7 } } },
-    { 0x1b1e23, 0x0c0d10, { { .25, .25, .62, .26, 0x5b6b7a }, { .80, .72, .62, .22, 0x2b8fa3 },
-                            { .50, 1.0, .62, .20, 0x3a3f4a }, { 0, 0, 0, 0, 0 } } },
+/* Layered hills: a sky (top → horizon), a soft sun glow, then ridges from far to near. Far ridges take the
+ * haze color (atmosphere), near ones the deep color; each ridge gets a light rim along its crest. */
+typedef struct {
+    const char *name;
+    unsigned sky_top, sky_mid, horizon, glow, haze, deep, rim;
+    double sun_x, sun_y, stars;
+} Wall;
+static const Wall WALL[] = {
+    { "Dusk",     0x0b1d33, 0x1d4f73, 0x7fd6e0, 0xb7f4ff, 0x3d86a6, 0x0a1830, 0xbff6ff, .68, .52, 0.0 },
+    { "Sunrise",  0x2a2a6e, 0x9a4f8f, 0xffb38a, 0xffe2b0, 0xd9768f, 0x2b1640, 0xffe6cf, .30, .56, 0.0 },
+    { "Night",    0x02040c, 0x0b1636, 0x2d4f86, 0x9fc4ff, 0x23406e, 0x03060f, 0x9fc4ff, .74, .40, 1.0 },
+    { "Meadow",   0x0f3b3f, 0x2a8a83, 0xc8f2c9, 0xf3ffd8, 0x4fa88a, 0x0c2a26, 0xe9ffe6, .24, .48, 0.0 },
+    { "Graphite", 0x14171c, 0x2b3038, 0x6b7480, 0xd9e2ee, 0x47505c, 0x0d0f12, 0xdfe6ee, .60, .50, 0.25 },
 };
 #define NWALL (int)(sizeof WALL / sizeof *WALL)
 
+static void rgb_of(unsigned c, double *r, double *g, double *b) {
+    *r = ((c >> 16) & 255) / 255.0;
+    *g = ((c >> 8) & 255) / 255.0;
+    *b = (c & 255) / 255.0;
+}
+
+static void mix_rgb(unsigned a, unsigned b, double t, double *r, double *g, double *bl) {
+    double r1, g1, b1, r2, g2, b2;
+    rgb_of(a, &r1, &g1, &b1);
+    rgb_of(b, &r2, &g2, &b2);
+    *r = r1 + (r2 - r1) * t;
+    *g = g1 + (g2 - g1) * t;
+    *bl = b1 + (b2 - b1) * t;
+}
+
+static double ridge_y(int layer, double u) {      /* u in 0..1 across the screen; result in screen fractions */
+    static const double base[] = { .56, .63, .71, .80, .90 };
+    static const double amp[] = { .055, .065, .07, .06, .05 };
+    double ph = layer * 1.7 + 0.4;
+    double y = base[layer] - amp[layer] * (0.55 * sin(u * 2 * M_PI * (0.9 + layer * 0.17) + ph) +
+                                          0.30 * sin(u * 2 * M_PI * (2.1 + layer * 0.31) + ph * 2.3) +
+                                          0.15 * sin(u * 2 * M_PI * (4.7 + layer * 0.53) + ph * 0.7));
+    return y;
+}
+
 static cairo_surface_t *make_wallpaper(int style) {
     style = ((style % NWALL) + NWALL) % NWALL;
+    const Wall *w = &WALL[style];
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_RGB24, sw, sh);
     cairo_t *cr = cairo_create(img);
-    unsigned t = WALL[style].top, b = WALL[style].bot;
-    cairo_pattern_t *g = cairo_pattern_create_linear(0, 0, 0, sh);
-    cairo_pattern_add_color_stop_rgb(g, 0, ((t >> 16) & 255) / 255.0, ((t >> 8) & 255) / 255.0, (t & 255) / 255.0);
-    cairo_pattern_add_color_stop_rgb(g, 1, ((b >> 16) & 255) / 255.0, ((b >> 8) & 255) / 255.0, (b & 255) / 255.0);
-    cairo_set_source(cr, g);
+    double r, g, b;
+    /* sky */
+    cairo_pattern_t *p = cairo_pattern_create_linear(0, 0, 0, sh * 0.72);
+    rgb_of(w->sky_top, &r, &g, &b);
+    cairo_pattern_add_color_stop_rgb(p, 0, r, g, b);
+    rgb_of(w->sky_mid, &r, &g, &b);
+    cairo_pattern_add_color_stop_rgb(p, 0.55, r, g, b);
+    rgb_of(w->horizon, &r, &g, &b);
+    cairo_pattern_add_color_stop_rgb(p, 1, r, g, b);
+    cairo_set_source(cr, p);
     cairo_paint(cr);
-    cairo_pattern_destroy(g);
+    cairo_pattern_destroy(p);
     double big = sw > sh ? sw : sh;
+    /* stars */
+    if (w->stars > 0) {
+        unsigned seed = 777;
+        int n = (int)(sw * sh / 2600 * w->stars);
+        for (int i = 0; i < n; i++) {
+            seed = seed * 1103515245u + 12345u;
+            double x = (seed >> 8) % (unsigned)sw;
+            seed = seed * 1103515245u + 12345u;
+            double y = (seed >> 8) % (unsigned)(sh * 0.62);
+            seed = seed * 1103515245u + 12345u;
+            double m = ((seed >> 8) % 1000) / 1000.0;
+            double a = (0.15 + 0.75 * m * m) * (1 - y / (sh * 0.62)) * w->stars;
+            cairo_arc(cr, x, y, 0.5 + m * 1.1, 0, 2 * M_PI);
+            cairo_set_source_rgba(cr, 0.85, 0.92, 1, a);
+            cairo_fill(cr);
+        }
+    }
+    /* sun / moon glow */
+    double sx = w->sun_x * sw, sy = w->sun_y * sh;
+    rgb_of(w->glow, &r, &g, &b);
     cairo_set_operator(cr, CAIRO_OPERATOR_SCREEN);
-    for (int i = 0; i < 4; i++) {
-        if (WALL[style].b[i].a <= 0) continue;
-        unsigned c = WALL[style].b[i].c;
-        double R = ((c >> 16) & 255) / 255.0, G = ((c >> 8) & 255) / 255.0, B = (c & 255) / 255.0;
-        double cx = WALL[style].b[i].x * sw, cy = WALL[style].b[i].y * sh, r = WALL[style].b[i].r * big;
-        cairo_pattern_t *rg = cairo_pattern_create_radial(cx, cy, 0, cx, cy, r);
-        cairo_pattern_add_color_stop_rgba(rg, 0, R, G, B, WALL[style].b[i].a);
-        cairo_pattern_add_color_stop_rgba(rg, 0.55, R, G, B, WALL[style].b[i].a * 0.35);
-        cairo_pattern_add_color_stop_rgba(rg, 1, R, G, B, 0);
-        cairo_set_source(cr, rg);
-        cairo_paint(cr);
-        cairo_pattern_destroy(rg);
-    }
-    /* two soft light bands sweeping across */
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    for (int k = 0; k < 2; k++) {
-        double y0 = sh * (0.55 + 0.17 * k);
-        cairo_move_to(cr, 0, y0);
-        cairo_curve_to(cr, sw * 0.3, y0 - sh * (0.28 - 0.1 * k), sw * 0.65, y0 + sh * 0.18, sw, y0 - sh * 0.12);
-        cairo_line_to(cr, sw, sh);
-        cairo_line_to(cr, 0, sh);
-        cairo_close_path(cr);
-        cairo_pattern_t *lg = cairo_pattern_create_linear(0, y0 - sh * 0.2, 0, sh);
-        cairo_pattern_add_color_stop_rgba(lg, 0, 1, 1, 1, 0.07 - 0.025 * k);
-        cairo_pattern_add_color_stop_rgba(lg, 1, 0, 0, 0, 0.18);
-        cairo_set_source(cr, lg);
-        cairo_fill(cr);
-        cairo_pattern_destroy(lg);
-    }
-    cairo_pattern_t *v = cairo_pattern_create_radial(sw / 2.0, sh / 2.0, big * 0.3, sw / 2.0, sh / 2.0, big * 0.8);
-    cairo_pattern_add_color_stop_rgba(v, 0, 0, 0, 0, 0);
-    cairo_pattern_add_color_stop_rgba(v, 1, 0, 0, 0, 0.4);
-    cairo_set_source(cr, v);
+    p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.55);
+    cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0.75);
+    cairo_pattern_add_color_stop_rgba(p, 0.08, r, g, b, 0.45);
+    cairo_pattern_add_color_stop_rgba(p, 0.35, r, g, b, 0.12);
+    cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0);
+    cairo_set_source(cr, p);
     cairo_paint(cr);
-    cairo_pattern_destroy(v);
+    cairo_pattern_destroy(p);
+    cairo_arc(cr, sx, sy, big * 0.028, 0, 2 * M_PI);
+    p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.028);
+    cairo_pattern_add_color_stop_rgba(p, 0, 1, 1, 1, 0.95);
+    cairo_pattern_add_color_stop_rgba(p, 0.8, r, g, b, 0.75);
+    cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0.0);
+    cairo_set_source(cr, p);
+    cairo_fill(cr);
+    cairo_pattern_destroy(p);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    /* ridges, far to near */
+    int layers = 5;
+    for (int L = 0; L < layers; L++) {
+        double t = (double)L / (layers - 1);           /* 0 far .. 1 near */
+        double ytop = 1;
+        cairo_new_path(cr);
+        cairo_move_to(cr, 0, sh);
+        for (int x = 0; x <= sw + 4; x += 4) {
+            double y = ridge_y(L, (double)x / sw);
+            if (y < ytop) ytop = y;
+            cairo_line_to(cr, x, y * sh);
+        }
+        cairo_line_to(cr, sw + 4, sh);
+        cairo_close_path(cr);
+        double r1, g1, b1, r2, g2, b2;
+        mix_rgb(w->haze, w->deep, pow(t, 0.8), &r1, &g1, &b1);
+        mix_rgb(w->haze, w->deep, pow(t, 0.8) * 0.6 + 0.4, &r2, &g2, &b2);
+        p = cairo_pattern_create_linear(0, ytop * sh, 0, sh);
+        cairo_pattern_add_color_stop_rgb(p, 0, r1, g1, b1);
+        cairo_pattern_add_color_stop_rgb(p, 1, r2, g2, b2);
+        cairo_set_source(cr, p);
+        cairo_fill_preserve(cr);
+        cairo_pattern_destroy(p);
+        /* light from the sun side washing over the crest */
+        p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.7);
+        rgb_of(w->glow, &r, &g, &b);
+        cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0.22 * (1 - t * 0.7));
+        cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0);
+        cairo_set_source(cr, p);
+        cairo_fill(cr);
+        cairo_pattern_destroy(p);
+        /* rim along the crest */
+        cairo_new_path(cr);
+        for (int x = 0; x <= sw + 4; x += 4) {
+            double y = ridge_y(L, (double)x / sw) * sh + 0.8;
+            if (x == 0) cairo_move_to(cr, x, y);
+            else cairo_line_to(cr, x, y);
+        }
+        rgb_of(w->rim, &r, &g, &b);
+        p = cairo_pattern_create_linear(0, 0, sw, 0);
+        double rimA = 0.30 * (1 - t * 0.6);
+        cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, rimA * (w->sun_x < .5 ? 1 : 0.25));
+        cairo_pattern_add_color_stop_rgba(p, w->sun_x, r, g, b, rimA);
+        cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, rimA * (w->sun_x < .5 ? 0.25 : 1));
+        cairo_set_source(cr, p);
+        cairo_set_line_width(cr, 1.6);
+        cairo_stroke(cr);
+        cairo_pattern_destroy(p);
+        /* haze between layers */
+        if (L < layers - 1) {
+            double hy = ridge_y(L + 1, 0.5) * sh;
+            p = cairo_pattern_create_linear(0, hy - sh * 0.12, 0, hy + sh * 0.02);
+            rgb_of(w->haze, &r, &g, &b);
+            cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0);
+            cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0.22);
+            cairo_rectangle(cr, 0, hy - sh * 0.12, sw, sh * 0.14);
+            cairo_set_source(cr, p);
+            cairo_fill(cr);
+            cairo_pattern_destroy(p);
+        }
+    }
+    /* soft vignette */
+    p = cairo_pattern_create_radial(sw / 2.0, sh * 0.45, big * 0.35, sw / 2.0, sh * 0.45, big * 0.85);
+    cairo_pattern_add_color_stop_rgba(p, 0, 0, 0, 0, 0);
+    cairo_pattern_add_color_stop_rgba(p, 1, 0, 0, 0, 0.35);
+    cairo_set_source(cr, p);
+    cairo_paint(cr);
+    cairo_pattern_destroy(p);
     cairo_destroy(cr);
     cairo_surface_flush(img);
     unsigned char *d = cairo_image_surface_get_data(img);   /* a little noise: no banding */
@@ -3219,7 +3324,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; i++) if (!cur_edge[i]) cur_edge[i] = cur_ptr;
     XDefineCursor(dpy, root, cur_ptr);
 
-    if (in_path("st")) { snprintf(term_base, sizeof term_base, "st -f 'Noto Sans Mono:size=12'"); term_st = 1; }
+    if (in_path("yadw-term")) { snprintf(term_base, sizeof term_base, "yadw-term"); term_st = 1; }
+    else if (in_path("st")) { snprintf(term_base, sizeof term_base, "st -f 'Noto Sans Mono:size=12'"); term_st = 1; }
     else snprintf(term_base, sizeof term_base, "xterm -fa 'Noto Sans Mono' -fs 12 -bg '#14181d' -fg '#e9edf2'");
 
     make_shadow();
