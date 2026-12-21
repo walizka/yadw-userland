@@ -1,0 +1,6 @@
+# yadwOS desktop session
+export SHELL=/usr/local/bin/yadwsh
+export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
+export GTK_THEME=Adwaita:dark
+command -v yadwos-clipd >/dev/null && yadwos-clipd &
+exec yadwde
