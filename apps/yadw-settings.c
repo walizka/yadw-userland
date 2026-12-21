@@ -283,7 +283,7 @@ static void draw_icon(cairo_t *cr, const char *name, double x, double y, int siz
 /* ---------------------------------------------------------------- hit areas (rebuilt every frame) */
 enum { H_SECTION, H_ACCENT, H_ANIM, H_WALL, H_DOCK, H_MAG, H_TTHEME, H_TSIZE, H_TCURSOR, H_TBLINK, H_TOPAC, H_ABOUT, H_TERM,
        H_RES, H_RESTART, H_VOLUME, H_MUTE, H_SOUNDDEV, H_LAYOUT, H_REPEAT, H_POINTER, H_NATURAL, H_CLOCK24, H_DATE,
-       H_NTP, H_ZONE, H_AUTOLOGIN, H_PASSWD };
+       H_NTP, H_ZONE, H_AUTOLOGIN, H_PASSWD, H_MON, H_DMODE, H_DRATE, H_MIRROR, H_DON, H_DMAIN, H_KEEP };
 typedef struct { double x, y, w, h; int kind, val; } Hit;
 static Hit hits[128];
 static int nhits;
@@ -733,47 +733,326 @@ static double list_rows(cairo_t *cr, double x, double y, double w, const char **
     return y + n * rh + 8;
 }
 
-/* ---------------------------------------------------------------- Display */
+/* ---------------------------------------------------------------- Display
+ * The screens come from xrandr: each output with its modes and refresh rates. Changes go to xrandr at once,
+ * a 15 second "Keep this?" puts the old setup back if the screen went dark, and what's kept is saved to
+ * ~/.config/yadwde/displays, which yadwde runs when you log in. With the plain EFI/VESA framebuffer there is
+ * one fixed mode: then the size is set in loader.conf for the next start, as before. */
 static const char *EFI_SIZES[] = { "1280x720", "1280x800", "1366x768", "1440x900", "1600x900", "1920x1080", "2560x1440" };
 #define NEFI (int)(sizeof EFI_SIZES / sizeof *EFI_SIZES)
-static char rr_modes[12][24];
-static int n_rr = -1, rr_cur, res_pending = -1;
+static int res_pending = -1;
 static char efi_cur[24];
 
+typedef struct { int w, h, nr; char rate[8][10]; } Mode;
+typedef struct {
+    char name[24];
+    int on, primary, x, y, w, h, nm, mode, rate;   /* mode, rate: indexes; -1 when off */
+    Mode m[16];
+} Out;
+static Out outs[6], saved_outs[6];
+static int nout = -1, dsel, mirror, saved_mirror, n_saved;
+static double keep_t0 = -1;                      /* when the "Keep this?" countdown started */
+static int drag_out = -1;                        /* a screen being dragged in the arrangement */
+static double drag_dx, drag_dy, drag_px, drag_py, arr_scale, arr_x0, arr_y0;
+static int arr_minx, arr_miny;
+
+static int out_w(const Out *o) { return o->mode >= 0 ? o->m[o->mode].w : o->w; }
+static int out_h(const Out *o) { return o->mode >= 0 ? o->m[o->mode].h : o->h; }
+
 static void load_display(void) {
-    if (n_rr >= 0) return;
-    n_rr = 0;
+    if (nout >= 0) return;
+    nout = 0;
     FILE *p = popen("xrandr -q 2>/dev/null", "r");
-    char line[256];
-    while (p && fgets(line, sizeof line, p) && n_rr < 12) {
+    char line[512];
+    Out *o = NULL;
+    while (p && fgets(line, sizeof line, p)) {
+        if (line[0] != ' ' && line[0] != '\t') {
+            o = NULL;
+            char name[24], state[24];
+            if (sscanf(line, "%23s %23s", name, state) != 2 || strcmp(state, "connected") || nout >= 6) continue;
+            o = &outs[nout++];
+            memset(o, 0, sizeof *o);
+            snprintf(o->name, sizeof o->name, "%s", name);
+            o->primary = strstr(line, " primary ") != NULL;
+            o->mode = o->rate = -1;
+            char *g = line + strlen(name) + 10;
+            for (char *t = strtok(g, " "); t; t = strtok(NULL, " "))
+                if (sscanf(t, "%dx%d+%d+%d", &o->w, &o->h, &o->x, &o->y) == 4) { o->on = 1; break; }
+            continue;
+        }
+        if (!o) continue;
         int w, h;
-        if (line[0] == ' ' && sscanf(line, " %dx%d", &w, &h) == 2) {
-            snprintf(rr_modes[n_rr], sizeof rr_modes[0], "%dx%d", w, h);
+        char res[32];
+        if (sscanf(line, " %31s", res) != 1 || sscanf(res, "%dx%d", &w, &h) != 2 || strchr(res, 'i') || o->nm >= 16) continue;
+        Mode *m = NULL;
+        for (int i = 0; i < o->nm; i++) if (o->m[i].w == w && o->m[i].h == h) m = &o->m[i];
+        if (!m) { m = &o->m[o->nm++]; memset(m, 0, sizeof *m); m->w = w; m->h = h; }
+        char *t = strstr(line, res) + strlen(res);
+        for (t = strtok(t, " \n"); t; t = strtok(NULL, " \n")) {
+            if (!strcmp(t, "+") || !strcmp(t, "*") || !strcmp(t, "*+")) {
+                if (strchr(t, '*') && m->nr) { o->mode = (int)(m - o->m); o->rate = m->nr - 1; }
+                continue;
+            }
+            if (!isdigit((unsigned char)t[0]) || m->nr >= 8) continue;
+            int cur = strchr(t, '*') != NULL;
+            t[strspn(t, "0123456789.")] = 0;
             int dup = 0;
-            for (int i = 0; i < n_rr; i++) dup |= !strcmp(rr_modes[i], rr_modes[n_rr]);
+            for (int i = 0; i < m->nr; i++) dup |= !strcmp(m->rate[i], t);
             if (dup) continue;
-            if (strchr(line, '*')) rr_cur = n_rr;
-            n_rr++;
+            snprintf(m->rate[m->nr], sizeof m->rate[0], "%s", t);
+            if (cur && o->on) { o->mode = (int)(m - o->m); o->rate = m->nr; }
+            m->nr++;
         }
     }
     if (p) pclose(p);
+    int prim = 0;
+    for (int i = 0; i < nout; i++) if (outs[i].primary) prim = 1;
+    for (int i = 0; i < nout && !prim; i++) if (outs[i].on) { outs[i].primary = 1; prim = 1; }
+    if (dsel >= nout) dsel = 0;
+    /* all on screens at the same place: mirrored */
+    int non = 0, same = 1;
+    for (int i = 0; i < nout; i++)
+        if (outs[i].on) { if (non++ && (outs[i].x != outs[0].x || outs[i].y != outs[0].y)) same = 0; }
+    mirror = non > 1 && same;
     read_cmd("sysrc -n -f /boot/loader.conf efi_max_resolution 2>/dev/null", efi_cur, sizeof efi_cur);
 }
 
-static void activate_res(int i) {
-    if (n_rr > 1) {                                   /* the graphics driver can change it now */
-        if (run_quiet("xrandr", "-s", rr_modes[i], NULL) == 0) { rr_cur = i; toast("Screen resolution changed", 0); }
-        else toast("The screen didn't accept that resolution", 1);
+/* the driver can change modes: more than one mode, or more than one screen */
+static int can_switch(void) { return nout > 1 || (nout == 1 && (outs[0].nm > 1 || outs[0].m[0].nr > 1)); }
+
+/* the xrandr arguments for the setup in outs[] */
+static int display_args(char *argv[], int max, char store[][40]) {
+    int n = 0, ns = 0;
+    argv[n++] = (char *)"xrandr";
+    for (int i = 0; i < nout && n < max - 10; i++) {
+        Out *o = &outs[i];
+        argv[n++] = (char *)"--output";
+        argv[n++] = o->name;
+        if (!o->on || o->mode < 0) { argv[n++] = (char *)"--off"; continue; }
+        snprintf(store[ns], 40, "%dx%d", o->m[o->mode].w, o->m[o->mode].h);
+        argv[n++] = (char *)"--mode"; argv[n++] = store[ns++];
+        if (o->rate >= 0 && o->rate < o->m[o->mode].nr && atof(o->m[o->mode].rate[o->rate]) > 0) {
+            argv[n++] = (char *)"--rate"; argv[n++] = o->m[o->mode].rate[o->rate];
+        }
+        snprintf(store[ns], 40, "%dx%d", mirror ? 0 : o->x, mirror ? 0 : o->y);
+        argv[n++] = (char *)"--pos"; argv[n++] = store[ns++];
+        if (o->primary) argv[n++] = (char *)"--primary";
+    }
+    argv[n] = NULL;
+    return n;
+}
+
+static int run_argv(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st = 1;
+    if (p > 0) waitpid(p, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+static void save_displays(void) {
+    char *argv[80], store[24][40], path[512];
+    display_args(argv, 80, store);
+    cfg_path(path, sizeof path, ".config/yadwde", "displays");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# the screens, as Settings > Display left them; yadwde runs this when you log in\n");
+    for (int i = 0; argv[i]; i++) fprintf(f, "%s'%s'", i ? " " : "", argv[i]);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+/* no gaps and no overlaps: the arrangement starts at 0,0 */
+static void normalize_positions(void) {
+    int mx = 1 << 30, my = 1 << 30;
+    for (int i = 0; i < nout; i++) if (outs[i].on) { if (outs[i].x < mx) mx = outs[i].x; if (outs[i].y < my) my = outs[i].y; }
+    if (mx == 1 << 30) return;
+    for (int i = 0; i < nout; i++) if (outs[i].on) { outs[i].x -= mx; outs[i].y -= my; }
+}
+
+/* screens that were side by side stay side by side when one changes size */
+static void reflow(int changed, int oldw, int oldh) {
+    Out *c = &outs[changed];
+    for (int i = 0; i < nout; i++) {
+        Out *o = &outs[i];
+        if (i == changed || !o->on) continue;
+        if (o->x >= c->x + oldw) o->x += out_w(c) - oldw;
+        if (o->y >= c->y + oldh) o->y += out_h(c) - oldh;
+    }
+}
+
+/* try the setup in outs[]: ask() = with the "Keep this?" countdown */
+static void apply_display(int ask) {
+    char *argv[80], store[24][40];
+    if (!ask || keep_t0 < 0) { memcpy(saved_outs, outs, sizeof outs); saved_mirror = mirror; n_saved = nout; }
+    normalize_positions();
+    display_args(argv, 80, store);
+    if (run_argv(argv) != 0) {
+        toast("The screen didn't accept that setting", 1);
+        memcpy(outs, saved_outs, sizeof outs);
+        mirror = saved_mirror;
+        keep_t0 = -1;
         return;
     }
+    if (ask) keep_t0 = now_ms();
+    else { keep_t0 = -1; save_displays(); toast("Display arrangement saved", 0); }
+}
+
+/* the snapshot before the change: put it back */
+static void revert_display(void) {
+    char *argv[80], store[24][40];
+    memcpy(outs, saved_outs, sizeof outs);
+    mirror = saved_mirror;
+    nout = n_saved;
+    display_args(argv, 80, store);
+    run_argv(argv);
+    keep_t0 = -1;
+    toast("Went back to the previous setting", 0);
+}
+
+static void keep_display(void) {
+    keep_t0 = -1;
+    save_displays();
+    toast("Display setting saved", 0);
+}
+
+static void set_mode(int i) {
+    Out *o = &outs[dsel];
+    if (i < 0 || i >= o->nm || (i == o->mode && o->on)) return;
+    if (keep_t0 < 0) { memcpy(saved_outs, outs, sizeof outs); saved_mirror = mirror; n_saved = nout; }
+    int ow_ = out_w(o), oh_ = out_h(o);
+    double want = o->mode >= 0 && o->rate >= 0 ? atof(o->m[o->mode].rate[o->rate]) : 60;
+    o->mode = i;
+    o->rate = 0;                                     /* the closest rate to the one before */
+    for (int r = 0; r < o->m[i].nr; r++)
+        if (fabs(atof(o->m[i].rate[r]) - want) < fabs(atof(o->m[i].rate[o->rate]) - want)) o->rate = r;
+    if (mirror)                                      /* mirrored screens all take the size, where they can */
+        for (int k = 0; k < nout; k++)
+            for (int j = 0; k != dsel && outs[k].on && j < outs[k].nm; j++)
+                if (outs[k].m[j].w == o->m[i].w && outs[k].m[j].h == o->m[i].h) { outs[k].mode = j; outs[k].rate = 0; }
+    reflow(dsel, ow_, oh_);
+    apply_display(1);
+}
+
+static void set_rate(int r) {
+    Out *o = &outs[dsel];
+    if (o->mode < 0 || r == o->rate) return;
+    if (keep_t0 < 0) { memcpy(saved_outs, outs, sizeof outs); saved_mirror = mirror; n_saved = nout; }
+    o->rate = r;
+    apply_display(1);
+}
+
+static void set_on(int on) {
+    Out *o = &outs[dsel];
+    int non = 0;
+    for (int i = 0; i < nout; i++) non += outs[i].on;
+    if (!on && non <= 1) { toast("At least one screen has to stay on", 1); return; }
+    if (keep_t0 < 0) { memcpy(saved_outs, outs, sizeof outs); saved_mirror = mirror; n_saved = nout; }
+    o->on = on;
+    if (on) {
+        if (o->mode < 0) { o->mode = 0; o->rate = 0; }
+        int right = 0;                               /* a screen that comes on goes to the right of the others */
+        for (int i = 0; i < nout; i++) if (i != dsel && outs[i].on && outs[i].x + out_w(&outs[i]) > right) right = outs[i].x + out_w(&outs[i]);
+        o->x = right; o->y = 0;
+    } else if (o->primary) {
+        o->primary = 0;
+        for (int i = 0; i < nout; i++) if (outs[i].on) { outs[i].primary = 1; break; }
+    }
+    apply_display(1);
+}
+
+static void set_main(void) {
+    if (!outs[dsel].on || outs[dsel].primary) return;
+    for (int i = 0; i < nout; i++) outs[i].primary = i == dsel;
+    apply_display(0);
+}
+
+static void set_mirror(int m) {
+    if (m == mirror) return;
+    if (keep_t0 < 0) { memcpy(saved_outs, outs, sizeof outs); saved_mirror = mirror; n_saved = nout; }
+    mirror = m;
+    if (m) {                                         /* the biggest size every screen has */
+        Out *a = &outs[dsel];
+        for (int i = 0; i < a->nm; i++) {
+            int all = 1;
+            for (int k = 0; k < nout; k++) {
+                if (!outs[k].on) continue;
+                int has = 0;
+                for (int j = 0; j < outs[k].nm; j++) has |= outs[k].m[j].w == a->m[i].w && outs[k].m[j].h == a->m[i].h;
+                all &= has;
+            }
+            if (!all) continue;
+            for (int k = 0; k < nout; k++)
+                for (int j = 0; outs[k].on && j < outs[k].nm; j++)
+                    if (outs[k].m[j].w == a->m[i].w && outs[k].m[j].h == a->m[i].h) { outs[k].mode = j; outs[k].rate = 0; }
+            break;
+        }
+    } else {                                         /* side by side, left to right */
+        int x = 0;
+        for (int k = 0; k < nout; k++) if (outs[k].on) { outs[k].x = x; outs[k].y = 0; x += out_w(&outs[k]); }
+    }
+    apply_display(1);
+}
+
+/* a dropped screen goes next to the closest edge of another one, so there are no gaps */
+static void drop_screen(int i, double nx, double ny) {
+    Out *d = &outs[i];
+    int bw = out_w(d), bh = out_h(d);
+    double best = 1e18;
+    int bx = (int)nx, by = (int)ny, any = 0;
+    for (int k = 0; k < nout; k++) {
+        if (k == i || !outs[k].on) continue;
+        Out *o = &outs[k];
+        int ow_ = out_w(o), oh_ = out_h(o);
+        int cand[4][2] = {
+            { o->x - bw, (int)ny }, { o->x + ow_, (int)ny }, { (int)nx, o->y - bh }, { (int)nx, o->y + oh_ } };
+        for (int c = 0; c < 4; c++) {
+            int cx = cand[c][0], cy = cand[c][1];
+            /* keep them touching along the edge, and line up edges that are close */
+            if (c < 2) { if (cy > o->y + oh_ - 40) cy = o->y + oh_ - 40; if (cy + bh < o->y + 40) cy = o->y + 40 - bh;
+                         if (abs(cy - o->y) < 80) cy = o->y; if (abs(cy + bh - o->y - oh_) < 80) cy = o->y + oh_ - bh; }
+            else { if (cx > o->x + ow_ - 40) cx = o->x + ow_ - 40; if (cx + bw < o->x + 40) cx = o->x + 40 - bw;
+                   if (abs(cx - o->x) < 80) cx = o->x; if (abs(cx + bw - o->x - ow_) < 80) cx = o->x + ow_ - bw; }
+            int overlap = 0;
+            for (int j = 0; j < nout; j++) {
+                if (j == i || !outs[j].on) continue;
+                Out *q = &outs[j];
+                if (cx < q->x + out_w(q) && cx + bw > q->x && cy < q->y + out_h(q) && cy + bh > q->y) overlap = 1;
+            }
+            if (overlap) continue;
+            double dd = (cx - nx) * (cx - nx) + (cy - ny) * (cy - ny);
+            if (dd < best) { best = dd; bx = cx; by = cy; any = 1; }
+        }
+    }
+    if (!any) return;
+    if (bx == d->x && by == d->y) return;
+    d->x = bx;
+    d->y = by;
+    apply_display(0);
+}
+
+static void activate_res(int i) {
     if (admin("resolution", EFI_SIZES[i], "Takes effect when you restart")) {
         snprintf(efi_cur, sizeof efi_cur, "%s", EFI_SIZES[i]);
         res_pending = i;
     }
 }
 
-static void sec_display(cairo_t *cr, double x, double y, double w) {
-    load_display();
+static void button(cairo_t *cr, double x, double y, double w, const char *label, int primary, int kind, int val) {
+    int hov = hit(x, y, w, 28, kind, val);
+    rrect(cr, x, y, w, 28, 8);
+    if (primary) col(cr, accent(), hov ? 1 : 0.88);
+    else col(cr, CARD2, hov ? 1 : 0.8);
+    cairo_fill(cr);
+    text(cr, label, FONT_B, x + w / 2, y + 14, 0xffffff, 1, 1, 0);
+}
+
+static void sec_display_efi(cairo_t *cr, double x, double y, double w) {
     char now[64];
     snprintf(now, sizeof now, "%d \xc3\x97 %d", DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
     card(cr, x, y, w, 62);
@@ -781,31 +1060,156 @@ static void sec_display(cairo_t *cr, double x, double y, double w) {
     text(cr, "Built-in display", FONT_B, x + 66, y + 22, TXT, 1, 0, 0);
     text(cr, now, FONT, x + 66, y + 42, TXT2, 1, 0, 0);
     text(cr, "Resolution", FONT_B, x + 4, y + 86, TXT, 1, 0, 0);
-    const char *labels[12], *subs[12];
-    int n, sel;
-    if (n_rr > 1) {
-        n = n_rr > 8 ? 8 : n_rr;
-        for (int i = 0; i < n; i++) { labels[i] = rr_modes[i]; subs[i] = i == 0 ? "Best" : NULL; }
-        sel = rr_cur;
-    } else {
-        n = NEFI;
-        sel = -1;
-        for (int i = 0; i < n; i++) {
-            labels[i] = EFI_SIZES[i];
-            subs[i] = NULL;
-            if (!strcmp(efi_cur, EFI_SIZES[i])) sel = i;
-        }
+    const char *labels[NEFI], *subs[NEFI];
+    int sel = -1;
+    for (int i = 0; i < NEFI; i++) {
+        labels[i] = EFI_SIZES[i];
+        subs[i] = NULL;
+        if (!strcmp(efi_cur, EFI_SIZES[i])) sel = i;
     }
-    double yy = list_rows(cr, x, y + 102, w, labels, subs, n, sel, H_RES, 80);
-    if (n_rr <= 1) {
-        text(cr, "This graphics driver sets the size when the computer starts.", FONT_S, x + 4, yy + 16, TXT2, 1, 0, 0);
-        if (res_pending >= 0) {
-            int hov = hit(x + w - 130, yy + 4, 130, 28, H_RESTART, 0);
-            rrect(cr, x + w - 130, yy + 4, 130, 28, 8);
-            col(cr, accent(), hov ? 1 : 0.85);
-            cairo_fill(cr);
-            text(cr, "Restart Now", FONT_B, x + w - 65, yy + 18, 0xffffff, 1, 1, 0);
+    double yy = list_rows(cr, x, y + 102, w, labels, subs, NEFI, sel, H_RES, 80);
+    text(cr, "This graphics driver sets the size when the computer starts.", FONT_S, x + 4, yy + 16, TXT2, 1, 0, 0);
+    text(cr, "Refresh rate, more screens and mirroring come with the GPU driver.", FONT_S, x + 4, yy + 34, TXT2, 1, 0, 0);
+    if (res_pending >= 0) button(cr, x + w - 130, yy + 4, 130, "Restart Now", 1, H_RESTART, 0);
+}
+
+/* a short name for an output: eDP/LVDS are the laptop's own screen */
+static void out_label(const Out *o, char *b, size_t n) {
+    if (!strncasecmp(o->name, "eDP", 3) || !strncasecmp(o->name, "LVDS", 4) || !strncasecmp(o->name, "DSI", 3))
+        snprintf(b, n, "Built-in Display");
+    else if (!strncasecmp(o->name, "HDMI", 4)) snprintf(b, n, "HDMI Display");
+    else if (!strncasecmp(o->name, "DP", 2) || !strncasecmp(o->name, "DisplayPort", 11)) snprintf(b, n, "DisplayPort Display");
+    else if (!strncasecmp(o->name, "VGA", 3)) snprintf(b, n, "VGA Display");
+    else snprintf(b, n, "%s", o->name);
+}
+
+static void sec_display(cairo_t *cr, double x, double y, double w) {
+    load_display();
+    if (!can_switch()) { sec_display_efi(cr, x, y, w); return; }
+    Out *o = &outs[dsel];
+    char lb[64];
+    if (nout > 1) {
+        /* the arrangement: the screens to scale, dragged around with the mouse */
+        double ch = 150;
+        card(cr, x, y, w, ch);
+        int minx = 1 << 30, miny = 1 << 30, maxx = -(1 << 30), maxy = -(1 << 30);
+        for (int i = 0; i < nout; i++) {
+            Out *q = &outs[i];
+            int qx = q->on ? q->x : maxx, qy = q->on ? q->y : 0;
+            if (!q->on) continue;
+            if (qx < minx) minx = qx;
+            if (qy < miny) miny = qy;
+            if (qx + out_w(q) > maxx) maxx = qx + out_w(q);
+            if (qy + out_h(q) > maxy) maxy = qy + out_h(q);
         }
+        if (drag_out < 0) {                          /* the scale stays put while dragging */
+            double sx = (w - 60) / (double)(maxx - minx), sy = (ch - 40) / (double)(maxy - miny);
+            arr_scale = sx < sy ? sx : sy;
+            if (arr_scale > 0.12) arr_scale = 0.12;
+            arr_minx = minx; arr_miny = miny;
+            arr_x0 = x + (w - (maxx - minx) * arr_scale) / 2;
+            arr_y0 = y + 12 + (ch - 30 - (maxy - miny) * arr_scale) / 2;
+        }
+        for (int i = 0; i < nout; i++) {
+            Out *q = &outs[i];
+            if (!q->on) continue;
+            double qx = arr_x0 + (q->x - arr_minx) * arr_scale, qy = arr_y0 + (q->y - arr_miny) * arr_scale;
+            if (i == drag_out && !mirror) { qx = drag_px - drag_dx; qy = drag_py - drag_dy; }
+            if (mirror && i != dsel) { qx += 6 * (i + 1); qy += 6 * (i + 1); }
+            double qw = out_w(q) * arr_scale, qh = out_h(q) * arr_scale;
+            hit(qx, qy, qw, qh, H_MON, i);
+            rrect(cr, qx, qy, qw, qh, 5);
+            cairo_set_source_rgb(cr, 0.20, 0.36, 0.62);
+            cairo_fill_preserve(cr);
+            col(cr, i == dsel ? accent() : 0x0d1014, 1);
+            cairo_set_line_width(cr, i == dsel ? 2.5 : 1.5);
+            cairo_stroke(cr);
+            if (q->primary) {                         /* the bar is on the main screen */
+                rrect(cr, qx + 3, qy + 3, qw - 6, 5, 2);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+                cairo_fill(cr);
+            }
+            out_label(q, lb, sizeof lb);
+            text(cr, lb, FONT_S, qx + qw / 2, qy + qh / 2, 0xffffff, 1, 1, (int)qw - 8);
+        }
+        text(cr, mirror ? "The screens show the same picture." : "Drag the screens to match your desk. The white bar is on the main screen.",
+             FONT_S, x + w / 2, y + ch - 12, TXT2, 1, 1, 0);
+        y += ch + 12;
+        static const char *MM[] = { "Extend", "Mirror" };
+        segmented(cr, x, y, 190, MM, 2, mirror, H_MIRROR, 5);
+        /* the selected screen: on or off, main or not */
+        text(cr, "On", FONT, x + 230, y + 15, TXT, 1, 0, 0);
+        toggle(cr, x + 258, y + 2, o->on, H_DON, 6);
+        if (o->on && !mirror) {
+            if (o->primary) text(cr, "Main screen", FONT_S, x + w, y + 15, TXT2, 1, 2, 0);
+            else button(cr, x + w - 150, y + 1, 150, "Make Main Screen", 0, H_DMAIN, 0);
+        }
+        y += 44;
+    } else {
+        card(cr, x, y, w, 62);
+        draw_icon(cr, "preferences-desktop-display", x + 14, y + 11, 40, 1);
+        out_label(o, lb, sizeof lb);
+        text(cr, lb, FONT_B, x + 66, y + 22, TXT, 1, 0, 0);
+        char now[64];
+        snprintf(now, sizeof now, "%d \xc3\x97 %d%s%s%s", out_w(o), out_h(o), o->rate >= 0 && o->mode >= 0 ? ", " : "",
+                 o->rate >= 0 && o->mode >= 0 ? o->m[o->mode].rate[o->rate] : "", o->rate >= 0 && o->mode >= 0 ? " Hz" : "");
+        text(cr, now, FONT, x + 66, y + 42, TXT2, 1, 0, 0);
+        y += 78;
+    }
+    if (keep_t0 >= 0) {                              /* "Keep this?" with a countdown */
+        double left = 15 - (now_ms() - keep_t0) / 1000;
+        animating = 1;
+        if (left <= 0) { revert_display(); return; }
+        card(cr, x, y, w, 70);
+        text(cr, "Keep this display setting?", FONT_B, x + 16, y + 24, TXT, 1, 0, 0);
+        char t[80];
+        snprintf(t, sizeof t, "Going back to the previous one in %d seconds.", (int)ceil(left));
+        text(cr, t, FONT_S, x + 16, y + 46, TXT2, 1, 0, 0);
+        button(cr, x + w - 196, y + 21, 88, "Go Back", 0, H_KEEP, 0);
+        button(cr, x + w - 100, y + 21, 88, "Keep", 1, H_KEEP, 1);
+        y += 84;
+    }
+    if (!o->on) {
+        out_label(o, lb, sizeof lb);
+        char t[96];
+        snprintf(t, sizeof t, "%s is off. Turn it on to choose its resolution.", lb);
+        text(cr, t, FONT, x + 4, y + 14, TXT2, 1, 0, 0);
+        return;
+    }
+    /* resolution: a grid of sizes, biggest first (the order xrandr gives) */
+    if (nout > 1) { out_label(o, lb, sizeof lb); char t[96]; snprintf(t, sizeof t, "Resolution \xe2\x80\x94 %s", lb); text(cr, t, FONT_B, x + 4, y + 8, TXT, 1, 0, 0); }
+    else text(cr, "Resolution", FONT_B, x + 4, y + 8, TXT, 1, 0, 0);
+    y += 22;
+    int cols = 4, shown = o->nm > (keep_t0 >= 0 ? 8 : 12) ? (keep_t0 >= 0 ? 8 : 12) : o->nm;
+    double gw = (w - (cols - 1) * 8) / cols;
+    for (int i = 0; i < shown; i++) {
+        double bx = x + (i % cols) * (gw + 8), by = y + (i / cols) * 36;
+        int hov = hit(bx, by, gw, 30, H_DMODE, i);
+        rrect(cr, bx, by, gw, 30, 8);
+        if (i == o->mode) col(cr, accent(), 1);
+        else col(cr, CARD2, hov ? 1 : 0.7);
+        cairo_fill(cr);
+        char t[40];
+        snprintf(t, sizeof t, "%d \xc3\x97 %d", o->m[i].w, o->m[i].h);
+        text(cr, t, i == o->mode ? FONT_B : FONT, bx + gw / 2, by + 15, TXT, 1, 1, (int)gw - 6);
+    }
+    y += ((shown + cols - 1) / cols) * 36 + 10;
+    /* refresh rate of the chosen size */
+    if (o->mode >= 0 && o->m[o->mode].nr > 0 && atof(o->m[o->mode].rate[0]) > 0) {
+        text(cr, "Refresh rate", FONT_B, x + 4, y + 8, TXT, 1, 0, 0);
+        y += 22;
+        Mode *m = &o->m[o->mode];
+        int nr = m->nr > 6 ? 6 : m->nr;
+        static char rl[8][20];
+        const char *opts[8];
+        for (int i = 0; i < nr; i++) {
+            double r = atof(m->rate[i]);
+            if (fabs(r - floor(r + 0.5)) < 0.03) snprintf(rl[i], sizeof rl[i], "%.0f Hz", r);
+            else snprintf(rl[i], sizeof rl[i], "%.2f Hz", r);
+            opts[i] = rl[i];
+        }
+        double sw = nr * 92 > w ? w : nr * 92;
+        segmented(cr, x, y, sw, opts, nr, o->rate < nr ? o->rate : 0, H_DRATE, 7);
     }
 }
 
@@ -1095,6 +1499,8 @@ static void spawn(const char *prog) {
 
 static void set_section(int s) {
     if (s < 0 || s >= NSEC || s == section) return;
+    if (keep_t0 >= 0) revert_display();             /* leaving without answering "Keep this?" */
+    if (SECTIONS[s].key[0] == 'd' && SECTIONS[s].key[1] == 'i') nout = -1;
     section = s;
     content_t = 0;
     for (int i = 0; i < 16; i++) anim_val[i] = -1;
@@ -1103,6 +1509,13 @@ static void set_section(int s) {
 static void activate(Hit *h) {
     switch (h->kind) {
     case H_RES: activate_res(h->val); break;
+    case H_DMODE: set_mode(h->val); break;
+    case H_DRATE: set_rate(h->val); break;
+    case H_MIRROR: set_mirror(h->val); break;
+    case H_DON: set_on(h->val); break;
+    case H_DMAIN: set_main(); break;
+    case H_KEEP: if (h->val) keep_display(); else revert_display(); break;
+    case H_MON: break;
     case H_RESTART: run_quiet("shutdown", "-r", "now", NULL); break;
     case H_VOLUME: set_volume(h->val / 100.0); break;
     case H_MUTE: set_mute(h->val); break;
@@ -1186,6 +1599,7 @@ int main(int argc, char **argv) {
             case MotionNotify:
                 mx = e.xmotion.x;
                 my = e.xmotion.y;
+                if ((e.xmotion.state & Button1Mask) && drag_out >= 0) { drag_px = mx; drag_py = my; }
                 if ((e.xmotion.state & Button1Mask) && pressed_hit >= 0 && hits[pressed_hit].kind == H_VOLUME) {
                     double v = (mx - vol_x) / vol_w;
                     set_volume(v < 0 ? 0 : v > 1 ? 1 : v);
@@ -1196,6 +1610,18 @@ int main(int argc, char **argv) {
             case ButtonPress:
                 if (e.xbutton.button == Button1) {
                     pressed_hit = hit_at(e.xbutton.x, e.xbutton.y);
+                    if (pressed_hit >= 0 && hits[pressed_hit].kind == H_MON) {
+                        Hit *hh = &hits[pressed_hit];
+                        dsel = hh->val;
+                        anim_val[6] = -1;
+                        if (!mirror) {
+                            drag_out = hh->val;
+                            drag_dx = e.xbutton.x - hh->x;
+                            drag_dy = e.xbutton.y - hh->y;
+                            drag_px = e.xbutton.x;
+                            drag_py = e.xbutton.y;
+                        }
+                    }
                     if (pressed_hit >= 0 && hits[pressed_hit].kind == H_VOLUME) {
                         double v = (e.xbutton.x - vol_x) / vol_w;
                         set_volume(v < 0 ? 0 : v > 1 ? 1 : v);
@@ -1208,6 +1634,15 @@ int main(int argc, char **argv) {
                 dirty = 1;
                 break;
             case ButtonRelease:
+                if (e.xbutton.button == Button1 && drag_out >= 0) {
+                    int i = drag_out;
+                    double moved = fabs(e.xbutton.x - drag_dx - (arr_x0 + (outs[i].x - arr_minx) * arr_scale)) +
+                                   fabs(e.xbutton.y - drag_dy - (arr_y0 + (outs[i].y - arr_miny) * arr_scale));
+                    drag_out = -1;
+                    if (moved > 4)
+                        drop_screen(i, (e.xbutton.x - drag_dx - arr_x0) / arr_scale + arr_minx,
+                                    (e.xbutton.y - drag_dy - arr_y0) / arr_scale + arr_miny);
+                }
                 if (e.xbutton.button == Button1) {
                     int h = hit_at(e.xbutton.x, e.xbutton.y);
                     if (h >= 0 && h == pressed_hit && hits[h].kind != H_VOLUME) activate(&hits[h]);

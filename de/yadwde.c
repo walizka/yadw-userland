@@ -27,6 +27,7 @@
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/Xrandr.h>
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/shape.h>
 #include <X11/keysym.h>
@@ -189,6 +190,10 @@ static char *ATOM_NAMES[NATOMS] = {
 /* ---------------------------------------------------------------- state */
 static Display *dpy;
 static int scr, sw, sh, depth, damage_ev, damage_err;
+/* screens: sw x sh is the main screen (the bar and the dock live there), at ox,oy in the whole picture of
+ * rootw x rooth. The bar, the dock and the overlays draw and take clicks in main-screen coordinates. */
+static int ox, oy, rootw, rooth, rr_ev = -1, nmon;
+static struct { int x, y, w, h; } mons[8];
 static Window root, overlay, checkwin, bar_in, dock_in, catcher;
 static Visual *vis;
 static Colormap cmap;
@@ -940,15 +945,42 @@ static Client *client_by_frame(Window f) {
 }
 
 static void work_area(int *x, int *y, int *w, int *h) {
-    *x = 0;
-    *y = BAR_H;
+    *x = ox;
+    *y = oy + BAR_H;
     *w = sw;
     *h = sh - BAR_H - DOCK_RES;
 }
 
-static void max_rect(double r[4]) {
+/* the screen a point is on (-1: the main one) */
+static int mon_at(int x, int y) {
+    for (int i = 0; i < nmon; i++)
+        if (x >= mons[i].x && x < mons[i].x + mons[i].w && y >= mons[i].y && y < mons[i].y + mons[i].h)
+            return mons[i].x == ox && mons[i].y == oy ? -1 : i;
+    return -1;
+}
+
+static int on_a_screen(int x, int y) {
+    for (int i = 0; i < nmon; i++)
+        if (x >= mons[i].x && x < mons[i].x + mons[i].w && y >= mons[i].y && y < mons[i].y + mons[i].h) return 1;
+    return 0;
+}
+
+/* the space for windows on the screen at x,y: the main screen leaves room for the bar and the dock */
+static void work_area_at(int px, int py, int *x, int *y, int *w, int *h) {
+    int m = mon_at(px, py);
+    if (m < 0) { work_area(x, y, w, h); return; }
+    *x = mons[m].x; *y = mons[m].y; *w = mons[m].w; *h = mons[m].h;
+}
+
+/* the top edge windows may not go above, at x,y */
+static int top_at(int px, int py) {
+    int m = mon_at(px, py);
+    return m < 0 ? oy + BAR_H : mons[m].y;
+}
+
+static void max_rect_at(int px, int py, double r[4]) {
     int x, y, w, h;
-    work_area(&x, &y, &w, &h);
+    work_area_at(px, py, &x, &y, &w, &h);
     r[0] = x + GAP; r[1] = y + GAP; r[2] = w - 2 * GAP; r[3] = h - 2 * GAP;
 }
 
@@ -1328,8 +1360,8 @@ static int item_of_class(const char *cls) {
 static void dock_target(Client *c, double r[4]) {
     int i = item_of_class(c->cls);
     double cx = i >= 0 ? items[i].cx : sw / 2.0, s = ICON * 0.8;
-    r[0] = cx - s / 2;
-    r[1] = sh - DBOT - DPAD - s;
+    r[0] = ox + cx - s / 2;
+    r[1] = oy + sh - DBOT - DPAD - s;
     r[2] = s;
     r[3] = s;
 }
@@ -1357,7 +1389,7 @@ static void zoom(Client *c) {
         set_geom_animated(c, c->ox - c->bw, c->oy - c->th, c->ow + 2 * c->bw, c->oh + c->th + c->bw);
     } else {
         double r[4];
-        max_rect(r);
+        max_rect_at(c->x + c->w / 2, c->y + c->h / 2, r);
         c->ox = c->x; c->oy = c->y; c->ow = c->w; c->oh = c->h;
         c->max = 1;
         set_geom_animated(c, r[0], r[1], r[2], r[3]);
@@ -1367,7 +1399,7 @@ static void zoom(Client *c) {
 static void tile(Client *c, int right) {
     if (!c || c->fixed || c->full || c->min) return;
     double r[4];
-    max_rect(r);
+    max_rect_at(c->x + c->w / 2, c->y + c->h / 2, r);
     if (!c->max) { c->ox = c->x; c->oy = c->y; c->ow = c->w; c->oh = c->h; }
     c->max = 1;
     double hw = (r[2] - GAP) / 2;
@@ -1422,7 +1454,9 @@ static void set_fullscreen(Client *c, int on) {
         c->sx = c->x; c->sy = c->y; c->sw_ = c->w; c->sh_ = c->h;
         c->full = 1;
         set_deco(c);
-        c->x = 0; c->y = 0; c->w = sw; c->h = sh;
+        int m = mon_at(c->x + c->w / 2, c->y + c->h / 2);
+        if (m < 0) { c->x = ox; c->y = oy; c->w = sw; c->h = sh; }
+        else { c->x = mons[m].x; c->y = mons[m].y; c->w = mons[m].w; c->h = mons[m].h; }
         XChangeProperty(dpy, c->win, A[NET_WM_STATE], XA_ATOM, 32, PropModeReplace,
                         (unsigned char *)&A[NET_WM_STATE_FULLSCREEN], 1);
     } else {
@@ -1537,8 +1571,8 @@ static void manage(Window w, int animate) {
         c->y = ay + c->th + (ah - c->h - c->th) / 3 + cascade;
         cascade = (cascade + 26) % 130;
     }
-    if (c->x + c->w > sw) c->x = sw - c->w;
-    if (c->x < c->bw) c->x = c->bw;
+    if (c->x + c->w > ox + sw) c->x = ox + sw - c->w;
+    if (c->x < ox + c->bw) c->x = ox + c->bw;
     if (c->y < ay + c->th) c->y = ay + c->th;
 
     XSetWindowAttributes fa;
@@ -1729,7 +1763,7 @@ static void dock_set_input(void) {
     }
     if (x < 0) { w += x; x = 0; }
     if (x + w > sw) w = sw - x;
-    XMoveResizeWindow(dpy, dock_in, x, y, w > 1 ? w : 1, h > 1 ? h : 1);
+    XMoveResizeWindow(dpy, dock_in, ox + x, oy + y, w > 1 ? w : 1, h > 1 ? h : 1);
 }
 
 static void rebuild_dock(void) {
@@ -1843,17 +1877,25 @@ static void dock_click(double x) {
 
 /* ---------------------------------------------------------------- wallpaper */
 static cairo_surface_t *make_wallpaper(int style) {
-    cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_RGB24, sw, sh);
+    cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_RGB24, rootw, rooth);
     cairo_t *cr = cairo_create(img);
-    wall_draw(cr, sw, sh, style);
+    for (int i = 0; i < (nmon ? nmon : 1); i++) {
+        int x = nmon ? mons[i].x : 0, y = nmon ? mons[i].y : 0, w = nmon ? mons[i].w : rootw, h = nmon ? mons[i].h : rooth;
+        cairo_save(cr);
+        cairo_rectangle(cr, x, y, w, h);
+        cairo_clip(cr);
+        cairo_translate(cr, x, y);
+        wall_draw(cr, w, h, style);
+        cairo_restore(cr);
+    }
     cairo_destroy(cr);
     cairo_surface_flush(img);
     unsigned char *d = cairo_image_surface_get_data(img);   /* a little noise: no banding */
     int stride = cairo_image_surface_get_stride(img);
     unsigned int seed = 12345;
-    for (int y = 0; y < sh; y++) {
+    for (int y = 0; y < rooth; y++) {
         unsigned int *row = (unsigned int *)(d + y * stride);
-        for (int x = 0; x < sw; x++) {
+        for (int x = 0; x < rootw; x++) {
             seed = seed * 1103515245u + 12345u;
             int n = (int)((seed >> 16) % 5) - 2;
             unsigned int p = row[x];
@@ -1863,7 +1905,7 @@ static cairo_surface_t *make_wallpaper(int style) {
         }
     }
     cairo_surface_mark_dirty(img);
-    cairo_surface_t *s = to_server(img, sw, sh, CAIRO_CONTENT_COLOR);
+    cairo_surface_t *s = to_server(img, rootw, rooth, CAIRO_CONTENT_COLOR);
     cairo_surface_destroy(img);
     return s;
 }
@@ -2644,7 +2686,9 @@ static void paint(double now) {
             else if (w->mapped) paint_plain(cr, w);
         }
     paint_snap(cr);
-    if (!(focused && focused->full && !focused->anim)) {
+    cairo_save(cr);
+    cairo_translate(cr, ox, oy);
+    if (!(focused && focused->full && !focused->anim && mon_at(focused->x, focused->y) < 0)) {
         paint_bar(cr, now);
         paint_dock(cr, now);
     }
@@ -2652,16 +2696,17 @@ static void paint(double now) {
     paint_menu(cr, now);
     paint_launcher(cr, now);
     paint_dialog(cr, now);
+    cairo_restore(cr);
     double e = (now - start_t0) / 700;                 /* the desktop fades in at login */
     if (e < 1) {
         animating = 1;
-        cairo_rectangle(cr, 0, 0, sw, sh);
+        cairo_rectangle(cr, 0, 0, rootw, rooth);
         col(cr, 0x000000, 1 - ease_in_out(e));
         cairo_fill(cr);
     }
     cairo_destroy(cr);
     cairo_surface_flush(backsurf);
-    XCopyArea(dpy, back, overlay, copygc, 0, 0, sw, sh, 0, 0);
+    XCopyArea(dpy, back, overlay, copygc, 0, 0, rootw, rooth, 0, 0);
     XSync(dpy, False);
 }
 
@@ -2679,11 +2724,16 @@ static void start_drag(Client *c, int mode, int edge, int px, int py) {
 
 static int snap_target(int px, int py, double r[4]) {
     double m[4];
-    max_rect(m);
+    max_rect_at(px, py, m);
+    int mi = mon_at(px, py);
+    int mx0 = mi < 0 ? ox : mons[mi].x, my0 = mi < 0 ? oy : mons[mi].y, mw = mi < 0 ? sw : mons[mi].w;
     double hw = (m[2] - GAP) / 2;
-    if (py <= BAR_H / 2) { memcpy(r, m, sizeof m); return 1; }
-    if (px <= 4) { r[0] = m[0]; r[1] = m[1]; r[2] = hw; r[3] = m[3]; return 2; }
-    if (px >= sw - 5) { r[0] = m[0] + hw + GAP; r[1] = m[1]; r[2] = hw; r[3] = m[3]; return 3; }
+    if (py <= my0 + (mi < 0 ? BAR_H / 2 : 4)) { memcpy(r, m, sizeof m); return 1; }
+    /* an edge another screen touches is a way across, not a place to snap */
+    if (px <= mx0 + 4 && on_a_screen(mx0 - 2, py)) return 0;
+    if (px >= mx0 + mw - 5 && on_a_screen(mx0 + mw + 1, py)) return 0;
+    if (px <= mx0 + 4) { r[0] = m[0]; r[1] = m[1]; r[2] = hw; r[3] = m[3]; return 2; }
+    if (px >= mx0 + mw - 5) { r[0] = m[0] + hw + GAP; r[1] = m[1]; r[2] = hw; r[3] = m[3]; return 3; }
     return 0;
 }
 
@@ -2703,7 +2753,8 @@ static void drag_motion(int xr, int yr) {
         }
         c->x = drag_x + dx;
         c->y = drag_y + dy;
-        if (c->y - c->th < BAR_H) c->y = BAR_H + c->th;
+        int top = top_at(xr, yr);
+        if (c->y - c->th < top) c->y = top + c->th;
         int fx, fy, fw, fh;
         frame_rect(c, &fx, &fy, &fw, &fh);
         XMoveWindow(dpy, c->frame, fx, fy);
@@ -2727,7 +2778,8 @@ static void drag_motion(int xr, int yr) {
         apply_limits(c, &nw, &nh);
         int nx = (drag_edge & E_L) ? drag_x + drag_w - nw : drag_x;
         int ny = (drag_edge & E_T) ? drag_y + drag_h - nh : drag_y;
-        if ((drag_edge & E_T) && ny - c->th < BAR_H) { ny = BAR_H + c->th; nh = drag_y + drag_h - ny; }
+        int top = top_at(xr, yr);
+        if ((drag_edge & E_T) && ny - c->th < top) { ny = top + c->th; nh = drag_y + drag_h - ny; }
         c->x = nx; c->y = ny; c->w = nw; c->h = nh;
         c->max = 0;
         place(c);
@@ -2752,8 +2804,11 @@ static void end_drag(void) {
     dirty = 1;
 }
 
-static void overlay_click(XButtonEvent *e) {
-    if (e->type != ButtonPress) return;
+static void overlay_click(XButtonEvent *ev) {
+    if (ev->type != ButtonPress) return;
+    XButtonEvent local = *ev, *e = &local;
+    e->x_root -= ox;
+    e->y_root -= oy;
     if (D.active) {
         int h = dialog_hit(e->x_root, e->y_root);
         if (h >= 0) close_dialog(h == 1);
@@ -2809,7 +2864,7 @@ static void on_button(XButtonEvent *e) {
         return;
     }
     if (e->window == dock_in) {
-        if (e->type == ButtonPress && e->button == Button1) dock_click(e->x_root);
+        if (e->type == ButtonPress && e->button == Button1) dock_click(e->x_root - ox);
         return;
     }
     if (e->window == root) {
@@ -2823,7 +2878,7 @@ static void on_button(XButtonEvent *e) {
             return;
         }
         if (!e->subwindow && e->button == Button3)
-            open_menu(DMENU, sizeof DMENU / sizeof *DMENU, e->x_root, e->y_root, 0);
+            open_menu(DMENU, sizeof DMENU / sizeof *DMENU, e->x_root - ox, e->y_root - oy, 0);
         return;
     }
     if (!c || c->min) return;
@@ -2868,13 +2923,13 @@ static void on_motion(XMotionEvent *e) {
         drag_motion(e->x_root, e->y_root);
         return;
     }
-    if (e->window == catcher) { overlay_motion(e->x_root, e->y_root); return; }
+    if (e->window == catcher) { overlay_motion(e->x_root - ox, e->y_root - oy); return; }
     if (e->window == bar_in) {
         int h = e->x < 42;
         if (h != bar_hover) { bar_hover = h; dirty = 1; }
         return;
     }
-    if (e->window == dock_in) { dock_mx = e->x_root; dirty = 1; return; }
+    if (e->window == dock_in) { dock_mx = e->x_root - ox; dirty = 1; return; }
     Client *c = find_client(e->window);
     if (!c || e->window != c->frame) return;
     int edge = edge_at(c, e->x, e->y);
@@ -2888,7 +2943,7 @@ static void on_crossing(XCrossingEvent *e) {
     if (e->window == dock_in) {
         if (e->type == EnterNotify) {
             if (!dock_hover) { dock_hover = 1; dock_set_input(); }
-            dock_mx = e->x_root;
+            dock_mx = e->x_root - ox;
         } else if (e->mode == NotifyNormal && e->detail != NotifyInferior) {
             dock_hover = 0;
             dock_mx = -1;
@@ -3004,6 +3059,8 @@ static void on_key(XKeyEvent *e) {
 }
 
 /* ---------------------------------------------------------------- events */
+static void screens_changed(void);
+
 static void handle(XEvent *ev) {
     Client *c;
     Win *w;
@@ -3119,11 +3176,70 @@ static void handle(XEvent *ev) {
         }
         break;
     default:
+        if (rr_ev >= 0 && (ev->type == rr_ev + RRScreenChangeNotify || ev->type == rr_ev + RRNotify)) {
+            if (ev->type == rr_ev + RRScreenChangeNotify) XRRUpdateConfiguration(ev);
+            screens_changed();
+            break;
+        }
         if (ev->type == damage_ev + XDamageNotify) {
             XDamageSubtract(dpy, ((XDamageNotifyEvent *)ev)->damage, None, None);
             dirty = 1;
         }
     }
+}
+
+/* where the screens are: from RandR's monitors; the main one is the primary, or the one at 0,0 */
+static void read_screens(void) {
+    rootw = DisplayWidth(dpy, scr);
+    rooth = DisplayHeight(dpy, scr);
+    nmon = 0;
+    int prim = -1;
+    if (rr_ev >= 0) {
+        int n = 0;
+        XRRMonitorInfo *m = XRRGetMonitors(dpy, root, True, &n);
+        for (int i = 0; m && i < n && nmon < 8; i++) {
+            mons[nmon].x = m[i].x; mons[nmon].y = m[i].y; mons[nmon].w = m[i].width; mons[nmon].h = m[i].height;
+            if (m[i].primary && prim < 0) prim = nmon;
+            nmon++;
+        }
+        if (m) XRRFreeMonitors(m);
+    }
+    if (prim < 0)
+        for (int i = 0; i < nmon; i++)
+            if (prim < 0 || mons[i].x + mons[i].y < mons[prim].x + mons[prim].y) prim = i;
+    if (prim < 0) { ox = oy = 0; sw = rootw; sh = rooth; }
+    else { ox = mons[prim].x; oy = mons[prim].y; sw = mons[prim].w; sh = mons[prim].h; }
+}
+
+static void screens_changed(void) {
+    int ow_ = rootw, oh_ = rooth;
+    read_screens();
+    if (rootw != ow_ || rooth != oh_) {
+        cairo_surface_destroy(backsurf);
+        XFreePixmap(dpy, back);
+        back = XCreatePixmap(dpy, root, rootw, rooth, depth);
+        backsurf = cairo_xlib_surface_create(dpy, back, vis, rootw, rooth);
+    }
+    XMoveResizeWindow(dpy, bar_in, ox, oy, sw, BAR_H);
+    XMoveResizeWindow(dpy, catcher, 0, 0, rootw, rooth);
+    if (wall_old) { cairo_surface_destroy(wall_old); wall_old = NULL; }
+    cairo_surface_destroy(wall);
+    wall = make_wallpaper(wall_style);
+    /* windows left on a screen that went away come back to the main one */
+    for (Client *c = clients; c; c = c->next) {
+        int cx = c->x + c->w / 2, cy = c->y + c->h / 2, seen = nmon == 0;
+        for (int i = 0; i < nmon; i++)
+            if (cx >= mons[i].x && cx < mons[i].x + mons[i].w && cy >= mons[i].y && cy < mons[i].y + mons[i].h) seen = 1;
+        if (!seen || c->full || c->max) {
+            if (c->full) { c->x = ox; c->y = oy; c->w = sw; c->h = sh; }
+            else if (c->max) { double r[4]; max_rect_at(ox, oy, r); c->x = (int)r[0] + c->bw; c->y = (int)r[1] + c->th; c->w = (int)r[2] - 2 * c->bw; c->h = (int)r[3] - c->th - c->bw; }
+            else { c->x = ox + (sw - c->w) / 2; c->y = oy + BAR_H + c->th + 40; }
+            place(c);
+            draw_frame(c);
+        }
+    }
+    rebuild_dock();
+    dirty = 1;
 }
 
 static void tick(double now) {
@@ -3173,8 +3289,18 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &usr1, NULL);
     scr = DefaultScreen(dpy);
     root = RootWindow(dpy, scr);
-    sw = DisplayWidth(dpy, scr);
-    sh = DisplayHeight(dpy, scr);
+    {   /* the screen arrangement saved in Settings > Display */
+        char p[512];
+        snprintf(p, sizeof p, "%s/.config/yadwde/displays", getenv("HOME") ? getenv("HOME") : ".");
+        if (access(p, R_OK) == 0) {
+            char cmd[600];
+            snprintf(cmd, sizeof cmd, "sh '%s' >/dev/null 2>&1", p);
+            if (system(cmd) != 0) fprintf(stderr, "yadwde: %s did not work\n", p);
+        }
+    }
+    int rr_err;
+    if (!XRRQueryExtension(dpy, &rr_ev, &rr_err)) rr_ev = -1;
+    read_screens();
     vis = DefaultVisual(dpy, scr);
     depth = DefaultDepth(dpy, scr);
     cmap = DefaultColormap(dpy, scr);
@@ -3208,8 +3334,8 @@ int main(int argc, char **argv) {
     XFixesSetWindowShapeRegion(dpy, overlay, ShapeInput, 0, 0, empty);
     XFixesDestroyRegion(dpy, empty);
     XSelectInput(dpy, overlay, ExposureMask);
-    back = XCreatePixmap(dpy, root, sw, sh, depth);
-    backsurf = cairo_xlib_surface_create(dpy, back, vis, sw, sh);
+    back = XCreatePixmap(dpy, root, rootw, rooth, depth);
+    backsurf = cairo_xlib_surface_create(dpy, back, vis, rootw, rooth);
     copygc = XCreateGC(dpy, overlay, 0, NULL);
 
     checkwin = input_window(-10, -10, 1, 1, 0);
@@ -3248,9 +3374,10 @@ int main(int argc, char **argv) {
     load_pins();
     for (int i = 0; i < npins; i++) pins_sig = pins_sig * 3 + pin_available(&pins[i]);
 
-    bar_in = input_window(0, 0, sw, BAR_H, ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
+    bar_in = input_window(ox, oy, sw, BAR_H, ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask);
     dock_in = input_window(0, sh - 1, 1, 1, ButtonPressMask | ButtonReleaseMask | PointerMotionMask | EnterWindowMask | LeaveWindowMask);
-    catcher = input_window(0, 0, sw, sh, ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
+    catcher = input_window(0, 0, rootw, rooth, ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
+    if (rr_ev >= 0) XRRSelectInput(dpy, root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
     setup_keys();
     XGrabButton(dpy, Button1, Mod1Mask, root, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                 GrabModeAsync, GrabModeAsync, None, cur_move);

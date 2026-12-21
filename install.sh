@@ -16,7 +16,7 @@ env ASSUME_ALWAYS_YES=yes pkg ${R:+-r "$R"} install -q \
     papirus-icon-theme adwaita-icon-theme noto-basic noto-sans-sc noto-emoji dejavu thunar dbus \
     doas xrandr xset setxkbmap xinput
 
-[ -x de/yadwde ] && [ -x apps/yadw-about ] && [ -x apps/yadw-term ] && [ -x apps/yadw-settings ] && [ -x login/yadw-login ] || make
+[ -x de/yadwde ] && [ -x apps/yadw-about ] && [ -x apps/yadw-term ] && [ -x apps/yadw-settings ] && [ -x apps/yadw-installer ] && [ -x login/yadw-login ] || make
 make install DESTDIR="$R"
 [ -z "${R#/}" ] && fc-cache -f >/dev/null 2>&1
 
