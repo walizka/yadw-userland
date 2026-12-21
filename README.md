@@ -48,13 +48,19 @@ Super or Alt (QEMU often keeps Super for the host):
 
 ## Apps
 
+- **yadw-settings**: System Settings (Y menu, dock gear, or the desktop's right-click menu).
+  Appearance: accent color, animation speed (Normal, Fast, Off). Wallpaper: previews of all five.
+  Dock: icon size with a live preview, magnification. Terminal: color theme, text size, cursor shape,
+  blinking, see-through background. Network: addresses and the Wi-Fi driver. About.
+  Changes apply at once: the desktop and open terminals reload their settings.
 - **yadw-term**: the yadwOS terminal. Real scrollback (10,000 lines): the mouse wheel scrolls it
   smoothly, with a scroll bar that fades in. Shift+PageUp/PageDown and Shift+Home/End also scroll;
   typing jumps back down. In full-screen apps (top, less, vim) the wheel moves through them.
   Select with the mouse (double-click selects a word, triple-click a line); middle-click pastes.
   Ctrl+Shift+C / Ctrl+Shift+V copy and paste; Ctrl + / - / 0 change the text size.
-  Slightly see-through, 256 colors and true color, UTF-8 with Polish letters, symbols and Chinese
-  (through font fallback).
+  Themes (yadw, Midnight, Light, Ember, Matrix), blinking cursor, Ctrl+Shift+N new window,
+  Ctrl+click opens a link. Solid by default (see-through is an option). 256 colors and true color,
+  UTF-8 with Polish letters, symbols and Chinese (through font fallback).
 - **yadw-about**: About This yadwOS (version, kernel, processor, memory, display); More Info runs fastfetch
 - the dock also has Files (Thunar), Terminal (yadw-term running yadwsh), Firefox (when installed),
   Matrix, Snake and Monitor
@@ -88,4 +94,4 @@ To build only: `make` (needs libX11, Xcomposite, Xdamage, Xfixes, Xrender, Xcurs
 
 `test/xtest.sh <built tree> <out dir>` runs the desktop on a virtual screen (Xvfb), drives it with xdotool
 (opening windows, the dock, menus, launcher, minimize, Alt+Tab, zoom, snapping, dialogs, closing)
-and saves screenshots, some in the middle of animations. `test/walls.sh` renders every wallpaper.
+and saves screenshots, some in the middle of animations. `test/walls.sh` renders every wallpaper; `test/settings.sh` drives System Settings and checks that the desktop and terminal follow.

@@ -10,4 +10,5 @@ Firefox  | firefox            | firefox     | firefox
 Matrix   | yadw:cmatrix       | Matrix      | yadw-matrix
 Snake    | yadw:snake         | Snake       | yadw-snake
 Monitor  | terminal:top       | Monitor     | utilities-system-monitor
+Settings | yadw-settings      | Settings    | preferences-system
 About    | yadw-about         | About       | yadwos

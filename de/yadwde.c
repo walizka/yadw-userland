@@ -39,6 +39,7 @@
 #include <librsvg/rsvg.h>
 #include <locale.h>
 #include <math.h>
+#include "../common/wallpaper.h"
 #include <pango/pangocairo.h>
 #include <signal.h>
 #include <stdio.h>
@@ -68,19 +69,19 @@
 #define RADIUS    10
 #define SB        24          /* shadow blur */
 #define SY        9           /* shadow drop */
-#define ICON      52
-#define ICON_PX   84          /* dock icons are rendered at this size, then scaled */
+#define ICON      dock_icon   /* dock icon size, from the settings */
+#define ICON_PX   108         /* dock icons are rendered at this size, then scaled */
 #define DPAD      7
 #define DGAP      8
 #define DBOT      6
 #define SEP_W     14
 #define DOCK_BOX  (ICON + 2 * DPAD)
 #define DOCK_RES  (DOCK_BOX + DBOT + 4)
-#define MAG       0.55
+#define MAG       dock_mag
 #define GAP       6           /* gap around zoomed and snapped windows */
 #define TXT       0xe9edf2
 #define TXT2      0x9aa3ad
-#define ACCENT    0x1f9ed1
+#define ACCENT    accent_rgb
 #define LW        600         /* launcher */
 #define LROW      46
 #define DW        390         /* dialog */
@@ -131,10 +132,11 @@ typedef struct { char title[128], sub[64], cmd[600], icon[128]; int score, kind;
 typedef struct { const char *label, *icon; int act; } MItem;
 typedef struct Icon { char key[200]; cairo_surface_t *s; struct Icon *next; } Icon;
 
-enum { ACT_NONE, ACT_ABOUT, ACT_TERMINAL, ACT_FILES, ACT_LAUNCHER, ACT_WALLPAPER, ACT_RESTART, ACT_SHUTDOWN, ACT_LOGOUT };
+enum { ACT_NONE, ACT_ABOUT, ACT_TERMINAL, ACT_FILES, ACT_LAUNCHER, ACT_WALLPAPER, ACT_RESTART, ACT_SHUTDOWN, ACT_LOGOUT, ACT_SETTINGS };
 
 static const MItem YMENU[] = {
-    { "About This yadwOS", "yadwos", ACT_ABOUT }, { 0, 0, 0 },
+    { "About This yadwOS", "yadwos", ACT_ABOUT },
+    { "System Settings...", "preferences-system", ACT_SETTINGS }, { 0, 0, 0 },
     { "Terminal", "utilities-terminal", ACT_TERMINAL },
     { "Files", "system-file-manager", ACT_FILES },
     { "Search Apps...", "system-search", ACT_LAUNCHER },
@@ -146,7 +148,8 @@ static const MItem YMENU[] = {
 static const MItem DMENU[] = {
     { "New Terminal", "utilities-terminal", ACT_TERMINAL },
     { "Search Apps...", "system-search", ACT_LAUNCHER },
-    { "Change Wallpaper", "preferences-desktop-wallpaper", ACT_WALLPAPER }, { 0, 0, 0 },
+    { "Change Wallpaper", "preferences-desktop-wallpaper", ACT_WALLPAPER },
+    { "System Settings...", "preferences-system", ACT_SETTINGS }, { 0, 0, 0 },
     { "About This yadwOS", "yadwos", ACT_ABOUT },
 };
 
@@ -198,7 +201,12 @@ static Cursor cur_edge[16], cur_move, cur_ptr;
 
 static Win *wins, **stack;
 static int nstack, stack_cap, stack_dirty = 1, dirty = 1, animating;
-static double last_paint, frame_dt = 16, start_t0, wall_t0;
+static double last_paint, last_real, frame_dt = 16, start_t0, wall_t0;
+/* settings (~/.config/yadwde/settings), reloaded when the Settings app sends SIGUSR1 */
+static int dock_icon = 52;
+static double dock_mag = 0.55, anim_speed = 1;
+static unsigned accent_rgb = 0x1f9ed1;
+static volatile sig_atomic_t reload_wanted;
 
 static Client *clients, *dying, *focused;
 static unsigned long serial_next;
@@ -249,10 +257,18 @@ static void draw_frame(Client *c);
 static void act(int a);
 
 /* ---------------------------------------------------------------- small helpers */
-static double now_ms(void) {
+static double real_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+/* the animation clock: runs faster than real time when animations are set to Fast or Off */
+static double clock_base_real, clock_base_anim;
+static double now_ms(void) { return clock_base_anim + (real_ms() - clock_base_real) * anim_speed; }
+static void set_anim_speed(double s) {
+    clock_base_anim = now_ms();
+    clock_base_real = real_ms();
+    anim_speed = s;
 }
 static double clamp01(double t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
 static double ease_out(double t) { t = clamp01(t); return 1 - (1 - t) * (1 - t) * (1 - t); }
@@ -1686,6 +1702,7 @@ static void load_pins(void) {
     add_pin("Matrix", "yadw:cmatrix", "Matrix", "yadw-matrix");
     add_pin("Snake", "yadw:snake", "Snake", "yadw-snake");
     add_pin("Monitor", "terminal:top", "Monitor", "utilities-system-monitor");
+    add_pin("Settings", "yadw-settings", "Settings", "preferences-system");
     add_pin("About", "yadw-about", "About", "yadwos");
 }
 
@@ -1823,171 +1840,10 @@ static void dock_click(double x) {
 }
 
 /* ---------------------------------------------------------------- wallpaper */
-/* Layered hills: a sky (top → horizon), a soft sun glow, then ridges from far to near. Far ridges take the
- * haze color (atmosphere), near ones the deep color; each ridge gets a light rim along its crest. */
-typedef struct {
-    const char *name;
-    unsigned sky_top, sky_mid, horizon, glow, haze, deep, rim;
-    double sun_x, sun_y, stars;
-} Wall;
-static const Wall WALL[] = {
-    { "Dusk",     0x0b1d33, 0x1d4f73, 0x7fd6e0, 0xb7f4ff, 0x3d86a6, 0x0a1830, 0xbff6ff, .68, .52, 0.0 },
-    { "Sunrise",  0x2a2a6e, 0x9a4f8f, 0xffb38a, 0xffe2b0, 0xd9768f, 0x2b1640, 0xffe6cf, .30, .56, 0.0 },
-    { "Night",    0x02040c, 0x0b1636, 0x2d4f86, 0x9fc4ff, 0x23406e, 0x03060f, 0x9fc4ff, .74, .40, 1.0 },
-    { "Meadow",   0x0f3b3f, 0x2a8a83, 0xc8f2c9, 0xf3ffd8, 0x4fa88a, 0x0c2a26, 0xe9ffe6, .24, .48, 0.0 },
-    { "Graphite", 0x14171c, 0x2b3038, 0x6b7480, 0xd9e2ee, 0x47505c, 0x0d0f12, 0xdfe6ee, .60, .50, 0.25 },
-};
-#define NWALL (int)(sizeof WALL / sizeof *WALL)
-
-static void rgb_of(unsigned c, double *r, double *g, double *b) {
-    *r = ((c >> 16) & 255) / 255.0;
-    *g = ((c >> 8) & 255) / 255.0;
-    *b = (c & 255) / 255.0;
-}
-
-static void mix_rgb(unsigned a, unsigned b, double t, double *r, double *g, double *bl) {
-    double r1, g1, b1, r2, g2, b2;
-    rgb_of(a, &r1, &g1, &b1);
-    rgb_of(b, &r2, &g2, &b2);
-    *r = r1 + (r2 - r1) * t;
-    *g = g1 + (g2 - g1) * t;
-    *bl = b1 + (b2 - b1) * t;
-}
-
-static double ridge_y(int layer, double u) {      /* u in 0..1 across the screen; result in screen fractions */
-    static const double base[] = { .56, .63, .71, .80, .90 };
-    static const double amp[] = { .055, .065, .07, .06, .05 };
-    double ph = layer * 1.7 + 0.4;
-    double y = base[layer] - amp[layer] * (0.55 * sin(u * 2 * M_PI * (0.9 + layer * 0.17) + ph) +
-                                          0.30 * sin(u * 2 * M_PI * (2.1 + layer * 0.31) + ph * 2.3) +
-                                          0.15 * sin(u * 2 * M_PI * (4.7 + layer * 0.53) + ph * 0.7));
-    return y;
-}
-
 static cairo_surface_t *make_wallpaper(int style) {
-    style = ((style % NWALL) + NWALL) % NWALL;
-    const Wall *w = &WALL[style];
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_RGB24, sw, sh);
     cairo_t *cr = cairo_create(img);
-    double r, g, b;
-    /* sky */
-    cairo_pattern_t *p = cairo_pattern_create_linear(0, 0, 0, sh * 0.72);
-    rgb_of(w->sky_top, &r, &g, &b);
-    cairo_pattern_add_color_stop_rgb(p, 0, r, g, b);
-    rgb_of(w->sky_mid, &r, &g, &b);
-    cairo_pattern_add_color_stop_rgb(p, 0.55, r, g, b);
-    rgb_of(w->horizon, &r, &g, &b);
-    cairo_pattern_add_color_stop_rgb(p, 1, r, g, b);
-    cairo_set_source(cr, p);
-    cairo_paint(cr);
-    cairo_pattern_destroy(p);
-    double big = sw > sh ? sw : sh;
-    /* stars */
-    if (w->stars > 0) {
-        unsigned seed = 777;
-        int n = (int)(sw * sh / 2600 * w->stars);
-        for (int i = 0; i < n; i++) {
-            seed = seed * 1103515245u + 12345u;
-            double x = (seed >> 8) % (unsigned)sw;
-            seed = seed * 1103515245u + 12345u;
-            double y = (seed >> 8) % (unsigned)(sh * 0.62);
-            seed = seed * 1103515245u + 12345u;
-            double m = ((seed >> 8) % 1000) / 1000.0;
-            double a = (0.15 + 0.75 * m * m) * (1 - y / (sh * 0.62)) * w->stars;
-            cairo_arc(cr, x, y, 0.5 + m * 1.1, 0, 2 * M_PI);
-            cairo_set_source_rgba(cr, 0.85, 0.92, 1, a);
-            cairo_fill(cr);
-        }
-    }
-    /* sun / moon glow */
-    double sx = w->sun_x * sw, sy = w->sun_y * sh;
-    rgb_of(w->glow, &r, &g, &b);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SCREEN);
-    p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.55);
-    cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0.75);
-    cairo_pattern_add_color_stop_rgba(p, 0.08, r, g, b, 0.45);
-    cairo_pattern_add_color_stop_rgba(p, 0.35, r, g, b, 0.12);
-    cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0);
-    cairo_set_source(cr, p);
-    cairo_paint(cr);
-    cairo_pattern_destroy(p);
-    cairo_arc(cr, sx, sy, big * 0.028, 0, 2 * M_PI);
-    p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.028);
-    cairo_pattern_add_color_stop_rgba(p, 0, 1, 1, 1, 0.95);
-    cairo_pattern_add_color_stop_rgba(p, 0.8, r, g, b, 0.75);
-    cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0.0);
-    cairo_set_source(cr, p);
-    cairo_fill(cr);
-    cairo_pattern_destroy(p);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    /* ridges, far to near */
-    int layers = 5;
-    for (int L = 0; L < layers; L++) {
-        double t = (double)L / (layers - 1);           /* 0 far .. 1 near */
-        double ytop = 1;
-        cairo_new_path(cr);
-        cairo_move_to(cr, 0, sh);
-        for (int x = 0; x <= sw + 4; x += 4) {
-            double y = ridge_y(L, (double)x / sw);
-            if (y < ytop) ytop = y;
-            cairo_line_to(cr, x, y * sh);
-        }
-        cairo_line_to(cr, sw + 4, sh);
-        cairo_close_path(cr);
-        double r1, g1, b1, r2, g2, b2;
-        mix_rgb(w->haze, w->deep, pow(t, 0.8), &r1, &g1, &b1);
-        mix_rgb(w->haze, w->deep, pow(t, 0.8) * 0.6 + 0.4, &r2, &g2, &b2);
-        p = cairo_pattern_create_linear(0, ytop * sh, 0, sh);
-        cairo_pattern_add_color_stop_rgb(p, 0, r1, g1, b1);
-        cairo_pattern_add_color_stop_rgb(p, 1, r2, g2, b2);
-        cairo_set_source(cr, p);
-        cairo_fill_preserve(cr);
-        cairo_pattern_destroy(p);
-        /* light from the sun side washing over the crest */
-        p = cairo_pattern_create_radial(sx, sy, 0, sx, sy, big * 0.7);
-        rgb_of(w->glow, &r, &g, &b);
-        cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0.22 * (1 - t * 0.7));
-        cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0);
-        cairo_set_source(cr, p);
-        cairo_fill(cr);
-        cairo_pattern_destroy(p);
-        /* rim along the crest */
-        cairo_new_path(cr);
-        for (int x = 0; x <= sw + 4; x += 4) {
-            double y = ridge_y(L, (double)x / sw) * sh + 0.8;
-            if (x == 0) cairo_move_to(cr, x, y);
-            else cairo_line_to(cr, x, y);
-        }
-        rgb_of(w->rim, &r, &g, &b);
-        p = cairo_pattern_create_linear(0, 0, sw, 0);
-        double rimA = 0.30 * (1 - t * 0.6);
-        cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, rimA * (w->sun_x < .5 ? 1 : 0.25));
-        cairo_pattern_add_color_stop_rgba(p, w->sun_x, r, g, b, rimA);
-        cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, rimA * (w->sun_x < .5 ? 0.25 : 1));
-        cairo_set_source(cr, p);
-        cairo_set_line_width(cr, 1.6);
-        cairo_stroke(cr);
-        cairo_pattern_destroy(p);
-        /* haze between layers */
-        if (L < layers - 1) {
-            double hy = ridge_y(L + 1, 0.5) * sh;
-            p = cairo_pattern_create_linear(0, hy - sh * 0.12, 0, hy + sh * 0.02);
-            rgb_of(w->haze, &r, &g, &b);
-            cairo_pattern_add_color_stop_rgba(p, 0, r, g, b, 0);
-            cairo_pattern_add_color_stop_rgba(p, 1, r, g, b, 0.22);
-            cairo_rectangle(cr, 0, hy - sh * 0.12, sw, sh * 0.14);
-            cairo_set_source(cr, p);
-            cairo_fill(cr);
-            cairo_pattern_destroy(p);
-        }
-    }
-    /* soft vignette */
-    p = cairo_pattern_create_radial(sw / 2.0, sh * 0.45, big * 0.35, sw / 2.0, sh * 0.45, big * 0.85);
-    cairo_pattern_add_color_stop_rgba(p, 0, 0, 0, 0, 0);
-    cairo_pattern_add_color_stop_rgba(p, 1, 0, 0, 0, 0.35);
-    cairo_set_source(cr, p);
-    cairo_paint(cr);
-    cairo_pattern_destroy(p);
+    wall_draw(cr, sw, sh, style);
     cairo_destroy(cr);
     cairo_surface_flush(img);
     unsigned char *d = cairo_image_surface_get_data(img);   /* a little noise: no banding */
@@ -2021,6 +1877,11 @@ static void load_settings(void) {
     if (!f) return;
     while (fgets(line, sizeof line, f))
         if (!strncmp(line, "wallpaper=", 10)) wall_style = atoi(line + 10);
+        else if (!strncmp(line, "dock_size=", 10)) dock_icon = clampi(atoi(line + 10), 36, 72);
+        else if (!strncmp(line, "magnify=", 8)) dock_mag = atoi(line + 8) ? 0.55 : 0;
+        else if (!strncmp(line, "accent=", 7)) accent_rgb = (unsigned)strtoul(line + 7 + (line[7] == '#'), NULL, 16) & 0xffffff;
+        else if (!strncmp(line, "animations=", 11))
+            set_anim_speed(!strncmp(line + 11, "fast", 4) ? 1.8 : !strncmp(line + 11, "off", 3) ? 14 : 1);
     fclose(f);
 }
 
@@ -2031,9 +1892,24 @@ static void save_settings(void) {
     settings_path(path, sizeof path, "settings");
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "wallpaper=%d\n", wall_style);
+    fprintf(f, "wallpaper=%d\ndock_size=%d\nmagnify=%d\naccent=%06x\nanimations=%s\n", wall_style, dock_icon,
+            dock_mag > 0, accent_rgb, anim_speed > 5 ? "off" : anim_speed > 1.2 ? "fast" : "normal");
     fclose(f);
 }
+
+static void reload_settings(void) {
+    int old_wall = wall_style;
+    load_settings();
+    if (wall_style != old_wall) {               /* cross-fade to the new wallpaper */
+        if (wall_old) cairo_surface_destroy(wall_old);
+        wall_old = wall;
+        wall = make_wallpaper(wall_style);
+        wall_t0 = now_ms();
+    }
+    dirty = 1;
+}
+
+static void on_usr1(int sig) { (void)sig; reload_wanted = 1; }
 
 static void next_wallpaper(void) {
     if (wall_old) cairo_surface_destroy(wall_old);
@@ -2324,6 +2200,7 @@ static void act(int a) {
         break;
     case ACT_LAUNCHER: open_launcher(); break;
     case ACT_WALLPAPER: next_wallpaper(); break;
+    case ACT_SETTINGS: spawn("yadw-settings"); break;
     case ACT_RESTART: case ACT_SHUTDOWN: case ACT_LOGOUT: open_dialog(a); break;
     }
 }
@@ -2707,7 +2584,7 @@ static void paint_snap(cairo_t *cr) {
 
 static void paint(double now) {
     frame_dt = last_paint > 0 ? now - last_paint : 16;
-    if (frame_dt > 50) frame_dt = 50;
+    if (frame_dt > 50 * anim_speed) frame_dt = 50 * anim_speed;
     if (frame_dt < 1) frame_dt = 1;
     animating = 0;
     if (stack_dirty) restack();
@@ -3259,6 +3136,10 @@ int main(int argc, char **argv) {
     fcntl(ConnectionNumber(dpy), F_SETFD, FD_CLOEXEC);
     signal(SIGCHLD, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction usr1;
+    memset(&usr1, 0, sizeof usr1);
+    usr1.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &usr1, NULL);
     scr = DefaultScreen(dpy);
     root = RootWindow(dpy, scr);
     sw = DisplayWidth(dpy, scr);
@@ -3373,17 +3254,19 @@ int main(int argc, char **argv) {
             XNextEvent(dpy, &ev);
             handle(&ev);
         }
-        double now = now_ms();
+        if (reload_wanted) { reload_wanted = 0; reload_settings(); }
+        double now = now_ms(), rnow = real_ms();
         tick(now);
-        if ((dirty || animating) && now - last_paint >= 15) {
+        if ((dirty || animating) && rnow - last_real >= 15) {
             dirty = 0;
             paint(now);
             last_paint = now;
+            last_real = rnow;
             finish_anims();
             continue;
         }
         if (XEventsQueued(dpy, QueuedAfterFlush)) continue;
-        double wait = (dirty || animating) ? 15 - (now - last_paint) : 1000;
+        double wait = (dirty || animating) ? 15 - (rnow - last_real) : 1000;
         if (wait < 1) wait = 1;
         struct timeval tv = { (long)(wait / 1000), (long)(fmod(wait, 1000) * 1000) };
         fd_set fds;

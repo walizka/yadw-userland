@@ -156,7 +156,18 @@ STORE = (f'<path d="M36,46 h56 l-5,42 a6,6 0 0 1 -6,5 h-34 a6,6 0 0 1 -6,-5 z" {
          '<path d="M64,58 v22 M55,71 l9,9 l9,-9" fill="none" stroke="#2f80ed" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>')
 INFO = f'<circle cx="64" cy="40" r="7" {W}/><path d="M64,56 v38" {WS} stroke-width="12"/>'
 
+PALETTE = ('<path d="M64,28 c-21,0 -38,16 -38,35 c0,19 16,33 34,33 c6,0 8,-4 6,-9 c-2,-5 0,-9 6,-9 h8 c11,0 20,-7 20,-18 c0,-18 -16,-32 -36,-32 z" fill="#fff"/>'
+           '<circle cx="46" cy="58" r="6" fill="#ff5a5f"/><circle cx="60" cy="44" r="6" fill="#ffb347"/>'
+           '<circle cx="78" cy="46" r="6" fill="#3fd67a"/><circle cx="88" cy="62" r="6" fill="#3f8de0"/>')
+DOCKG = ('<rect x="26" y="34" width="76" height="46" rx="6" fill="#fff" fill-opacity="0.35"/>'
+         '<rect x="24" y="82" width="80" height="18" rx="7" fill="#fff"/>'
+         '<rect x="31" y="86" width="10" height="10" rx="3" fill="#3f8de0"/><rect x="45" y="86" width="10" height="10" rx="3" fill="#ff5a5f"/>'
+         '<rect x="59" y="86" width="10" height="10" rx="3" fill="#3fd67a"/><rect x="73" y="86" width="10" height="10" rx="3" fill="#ffb347"/>'
+         '<rect x="87" y="86" width="10" height="10" rx="3" fill="#8a5cf0"/>')
+
 APPS = {
+    "preferences-desktop-theme": ("#ff9a8b", "#c7509e", PALETTE, ["preferences-desktop-color", "applications-graphics", "yadw-appearance"]),
+    "preferences-desktop-dock": ("#7fb2ff", "#4258d9", DOCKG, ["yadw-dock"]),
     # name: (top, bottom, glyph, aliases)
     "utilities-terminal": ("#465263", "#1c222b", TERMINAL,
                            ["terminal", "yadw-term", "Yadw-term", "st", "xterm", "org.gnome.Terminal", "utilities-x-terminal"]),

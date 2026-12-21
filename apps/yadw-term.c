@@ -7,7 +7,11 @@
  *     In full-screen apps (top, less, vim) the wheel moves through them like arrow keys.
  *   - select with the mouse (double-click a word, triple-click a line); the selection is copied
  *     at once, middle-click pastes it; Ctrl+Shift+C / Ctrl+Shift+V copy and paste (clipboard)
- *   - a see-through background when the desktop composites (yadwde does), padding, Ctrl +/-/0 zoom
+ *   - color themes (yadw, Midnight, Light, Ember, Matrix), a blinking cursor (block, underline or bar),
+ *     Ctrl +/-/0 text size, Ctrl+Shift+N a new window, Ctrl+click opens a link in the browser
+ *   - settings in ~/.config/yadw/terminal (font, size, theme, opacity, cursor, blink), which System
+ *     Settings writes; SIGUSR1 makes open terminals apply them at once. Opacity below 100 makes the
+ *     window see-through under yadwde.
  *
  * usage: yadw-term [-c class] [-t title] [-g COLSxROWS] [-f font] [-d dir] [-e command args...] */
 #define _GNU_SOURCE
@@ -35,10 +39,9 @@
 #include <unistd.h>
 #include <wchar.h>
 
-#define PAD      10
+#define PAD      6
 #define SB_MAX   10000
 #define DEF_FONT "Noto Sans Mono"
-#define BG_ALPHA 0.93
 
 /* ---------------------------------------------------------------- cells */
 enum { AT_BOLD = 1, AT_DIM = 2, AT_ITALIC = 4, AT_UNDER = 8, AT_REV = 16, AT_HIDE = 32, AT_STRIKE = 64,
@@ -51,14 +54,32 @@ typedef struct { uint32_t ch, fg, bg; uint16_t at; } Cell;
 typedef struct { Cell **line; int rows, cols; } Grid;
 typedef struct { Cell *c; int n; } SLine;
 
-static const uint32_t PAL16[16] = {
-    0x1d2228, 0xf2626b, 0x7ed491, 0xf5c26b, 0x5aa8f2, 0xc592f0, 0x4fd1e0, 0xd7dde3,
-    0x5c6570, 0xff7b83, 0x9be8ab, 0xffd68a, 0x7dbcff, 0xd6aaff, 0x78e3ef, 0xf4f7fa,
+/* color themes: name, foreground, background, cursor, selection, the 16 ANSI colors */
+typedef struct { const char *name; uint32_t fg, bg, cur, sel, c[16]; } Theme;
+static const Theme THEMES[] = {
+    { "yadw", 0xe6eaef, 0x13171c, 0x3fd6f2, 0x2a5f7d,
+      { 0x1d2228, 0xf2626b, 0x7ed491, 0xf5c26b, 0x5aa8f2, 0xc592f0, 0x4fd1e0, 0xd7dde3,
+        0x5c6570, 0xff7b83, 0x9be8ab, 0xffd68a, 0x7dbcff, 0xd6aaff, 0x78e3ef, 0xf4f7fa } },
+    { "Midnight", 0xd8def5, 0x0b0e1a, 0x8aa4ff, 0x2c3566,
+      { 0x161a2c, 0xff6b8b, 0x7ee0b0, 0xffd27a, 0x6f9bff, 0xb18cff, 0x5fd7ff, 0xc9cfe6,
+        0x4a5170, 0xff8aa3, 0x9ff0c8, 0xffe09c, 0x90b4ff, 0xc8aaff, 0x8ae4ff, 0xf2f4ff } },
+    { "Light", 0x24292f, 0xf7f8fa, 0x1f6feb, 0xc6dcff,
+      { 0x24292f, 0xcf222e, 0x1a7f37, 0x9a6700, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
+        0x57606a, 0xe5534b, 0x2da44e, 0xbf8700, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f } },
+    { "Ember", 0xf0e3d4, 0x1b1411, 0xffa657, 0x5a3626,
+      { 0x2a201b, 0xf0705a, 0xa5c96b, 0xf5b85a, 0x7fa9d8, 0xd892b8, 0x7fcbb8, 0xe0d2c2,
+        0x6b5a4e, 0xff8a73, 0xbfe08a, 0xffcd7a, 0x9cc2ec, 0xeaaacb, 0x9be0cf, 0xfff4e6 } },
+    { "Matrix", 0x8cff9e, 0x020804, 0x3cf07a, 0x1f5a2e,
+      { 0x0b1a0f, 0x5fd77a, 0x3cf07a, 0xa8ff9e, 0x2fbf5a, 0x6fe08a, 0x7dffb0, 0xb8ffc4,
+        0x2c5a36, 0x7ff09a, 0x6dff9c, 0xd0ffc8, 0x50d878, 0x96f0aa, 0xa6ffc8, 0xe4ffe8 } },
 };
-#define FG_RGB   0xe6eaef
-#define BG_RGB   0x13171c
-#define CUR_RGB  0x3fd6f2
-#define SEL_RGB  0x2a5f7d
+#define NTHEMES (int)(sizeof THEMES / sizeof *THEMES)
+static uint32_t FG_RGB = 0xe6eaef, BG_RGB = 0x13171c, CUR_RGB = 0x3fd6f2, SEL_RGB = 0x2a5f7d;
+static uint32_t PAL16[16];
+static double opacity = 1.0;              /* below 1 the window is see-through (needs yadwde) */
+static int blink = 1, blink_on = 1;
+static double blink_t0;
+static volatile sig_atomic_t reload_wanted;
 
 static uint32_t palette[256];
 
@@ -122,6 +143,51 @@ static double now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+/* ---------------------------------------------------------------- settings (~/.config/yadw/terminal) */
+static int cfg_cursor;                     /* 0 block, 1 underline, 2 bar */
+
+static void apply_theme(const char *name) {
+    const Theme *t = &THEMES[0];
+    for (int i = 0; i < NTHEMES; i++)
+        if (!strcasecmp(THEMES[i].name, name)) t = &THEMES[i];
+    FG_RGB = t->fg;
+    BG_RGB = t->bg;
+    CUR_RGB = t->cur;
+    SEL_RGB = t->sel;
+    for (int i = 0; i < 16; i++) PAL16[i] = t->c[i];
+}
+
+/* reads the settings; returns 1 when the font changed */
+static int load_config(void) {
+    char path[512], line[256], theme[64] = "yadw", fname[128];
+    double size = 12;
+    snprintf(fname, sizeof fname, "%s", "Noto Sans Mono");
+    snprintf(path, sizeof path, "%s/.config/yadw/terminal", getenv("HOME") ? getenv("HOME") : ".");
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *v = strchr(line, '=');
+        if (!v || line[0] == '#') continue;
+        *v++ = 0;
+        if (!strcmp(line, "theme")) snprintf(theme, sizeof theme, "%s", v);
+        else if (!strcmp(line, "font") && *v) snprintf(fname, sizeof fname, "%s", v);
+        else if (!strcmp(line, "size")) size = atof(v);
+        else if (!strcmp(line, "opacity")) opacity = atof(v) / (atof(v) > 1 ? 100.0 : 1.0);
+        else if (!strcmp(line, "cursor")) cfg_cursor = !strcmp(v, "underline") ? 1 : !strcmp(v, "bar") ? 2 : 0;
+        else if (!strcmp(line, "blink")) blink = atoi(v);
+    }
+    if (f) fclose(f);
+    if (opacity < 0.5) opacity = 0.5;
+    if (opacity > 1) opacity = 1;
+    if (size < 6) size = 6;
+    if (size > 40) size = 40;
+    apply_theme(theme);
+    int changed = strcmp(fname, font_name) || fabs(size - font_size) > 0.01;
+    snprintf(font_name, sizeof font_name, "%s", fname);
+    font_size = size;
+    return changed;
 }
 
 /* ---------------------------------------------------------------- pty output */
@@ -364,7 +430,7 @@ static void reset_term(void) {
     bot = rows - 1;
     m_appcursor = m_appkeypad = m_insert = m_origin = m_bpaste = m_mouse = m_sgrmouse = m_focus = 0;
     m_autowrap = m_cursor = 1;
-    cursor_style = 0;
+    cursor_style = cfg_cursor;
     gl = charset[0] = charset[1] = 0;
     reset_tabs();
     dirty = 1;
@@ -914,6 +980,7 @@ static void draw_line(Cell *l, int n, int y, long absl, int is_cursor_line) {
         int wcell = (c.at & AT_WIDE) ? 2 : 1;
         if (is_selected(absl, x)) { bg = SEL_RGB; bgdef = 0; }
         int cursor_here = is_cursor_line && x == cx && m_cursor && scroll_off == 0 && fabs(view_px) < 0.5;
+        if (cursor_here && blink && focused && !blink_on) cursor_here = 0;
         if (cursor_here && focused && cursor_style == 0) { uint32_t t = fg; fg = bg == SEL_RGB ? BG_RGB : BG_RGB; bg = CUR_RGB; bgdef = 0; (void)t; }
         if (!bgdef) fill(bg, 255, x0 + x * cw, y, wcell * cw, ch);
         if (cursor_here && !(focused && cursor_style == 0)) {
@@ -943,7 +1010,7 @@ static void draw_line(Cell *l, int n, int y, long absl, int is_cursor_line) {
 }
 
 static void draw(void) {
-    int bga = argb ? (int)(BG_ALPHA * 255) : 255;
+    int bga = argb ? (int)(opacity * 255) : 255;
     fill(BG_RGB, bga, 0, 0, winw, winh);
     double topv = -view_px / ch;
     int first = (int)floor(topv);
@@ -1045,6 +1112,64 @@ static void cell_at(int x, int y, long *absl, int *col) {
     *col = c;
 }
 
+static void spawn_detached(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        if (fork() == 0) {
+            int nul = open("/dev/null", O_RDWR);
+            if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (p > 0) waitpid(p, NULL, 0);
+}
+
+static void new_window(void) {
+    char *argv[] = { (char *)"yadw-term", NULL };
+    spawn_detached(argv);
+}
+
+/* Ctrl+click on a link opens it in the web browser */
+static int open_url_at(int px, int py) {
+    long absl;
+    int col;
+    cell_at(px, py, &absl, &col);
+    Cell *l;
+    int n;
+    if (!line_by_abs(absl, &l, &n)) return 0;
+    char text[1024];
+    int map[1024], len = 0;
+    for (int x = 0; x < n && len < 1000; x++) {
+        if (l[x].at & AT_DUMMY) continue;
+        uint32_t c = l[x].ch;
+        text[len] = c > 32 && c < 127 ? (char)c : ' ';
+        map[len++] = x;
+    }
+    text[len] = 0;
+    int at = 0;
+    while (at < len && map[at] < col) at++;
+    for (char *p = text; (p = strstr(p, "http")); p++) {
+        if (strncmp(p, "http://", 7) && strncmp(p, "https://", 8)) continue;
+        int st = (int)(p - text), en = st;
+        while (en < len && text[en] != ' ' && !strchr("\"'<>()[]{}", text[en])) en++;
+        while (en > st && strchr(".,;:!?", text[en - 1])) en--;
+        if (at >= st && at < en) {
+            char url[1024];
+            snprintf(url, sizeof url, "%.*s", en - st, p);
+            char *ff[] = { (char *)"firefox", url, NULL }, *xo[] = { (char *)"xdg-open", url, NULL };
+            if (!system("command -v firefox >/dev/null 2>&1")) spawn_detached(ff);
+            else spawn_detached(xo);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void on_usr1(int sig) { (void)sig; reload_wanted = 1; }
+
 static void key_press(XKeyEvent *e) {
     char text[64];
     KeySym sym = NoSymbol;
@@ -1057,6 +1182,9 @@ static void key_press(XKeyEvent *e) {
     unsigned int mods = e->state;
     int shift = mods & ShiftMask, ctrl = mods & ControlMask, altk = mods & Mod1Mask;
 
+    blink_on = 1;
+    blink_t0 = now_ms();
+    if (ctrl && shift && (sym == XK_N || sym == XK_n)) { new_window(); return; }
     if (ctrl && shift && (sym == XK_C || sym == XK_c)) { if (sel_on) own(a_clipboard, sel_text()); return; }
     if (ctrl && shift && (sym == XK_V || sym == XK_v)) { request_paste(a_clipboard); return; }
     if (shift && sym == XK_Insert) { request_paste(XA_PRIMARY); return; }
@@ -1140,6 +1268,7 @@ static void button(XButtonEvent *e, int press) {
         mouse_report(b == Button1 ? 0 : b == Button2 ? 1 : 2, e->x, e->y, !press, e->state);
         return;
     }
+    if (b == Button1 && press && (e->state & ControlMask) && open_url_at(e->x, e->y)) return;
     if (b == Button1) {
         if (press) {
             click_count = (e->time - last_click_time < 350) ? click_count % 3 + 1 : 1;
@@ -1327,6 +1456,13 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%dx%d", &gc, &gr) != 2) usage();
         } else usage();
     }
+    int cli_font = strcmp(font_name, DEF_FONT) != 0;
+    char cli_name[128];
+    double cli_size = font_size;
+    snprintf(cli_name, sizeof cli_name, "%s", font_name);
+    load_config();
+    if (cli_font) { snprintf(font_name, sizeof font_name, "%s", cli_name); font_size = cli_size; }   /* -f wins */
+    cursor_style = cfg_cursor;
     for (int i = 0; i < 16; i++) palette[i] = PAL16[i];
     for (int i = 0; i < 216; i++) {
         int r = i / 36, g = (i / 6) % 6, b = i % 6;
@@ -1339,7 +1475,7 @@ int main(int argc, char **argv) {
     scr = DefaultScreen(dpy);
     visual = DefaultVisual(dpy, scr);
     depth = DefaultDepth(dpy, scr);
-    argb = pick_argb_visual();
+    argb = opacity < 0.995 && pick_argb_visual();
     cmap = argb ? XCreateColormap(dpy, RootWindow(dpy, scr), visual, AllocNone) : DefaultColormap(dpy, scr);
     open_fonts();
 
@@ -1395,6 +1531,10 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_child;
     sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
     sigaction(SIGCHLD, &sa, NULL);
+    struct sigaction su;
+    memset(&su, 0, sizeof su);
+    su.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &su, NULL);
     signal(SIGPIPE, SIG_IGN);
     spawn_shell(cmd, dir);
     XMapWindow(dpy, win);
@@ -1439,13 +1579,46 @@ int main(int argc, char **argv) {
         FD_SET(xfd, &fds);
         FD_SET(pty, &fds);
         double now = now_ms();
+        if (reload_wanted) {                     /* the Settings app changed something */
+            reload_wanted = 0;
+            int font_changed = load_config();
+            for (int i = 0; i < 16; i++) palette[i] = PAL16[i];
+            cursor_style = cfg_cursor;
+            if (font_changed) {
+                open_fonts();
+                XSizeHints *hints = XAllocSizeHints();
+                hints->flags = PMinSize | PBaseSize | PResizeInc;
+                hints->base_width = hints->base_height = 2 * PAD;
+                hints->width_inc = cw;
+                hints->height_inc = ch;
+                hints->min_width = 2 * PAD + 10 * cw;
+                hints->min_height = 2 * PAD + 2 * ch;
+                XSetWMNormalHints(dpy, win, hints);
+                XFree(hints);
+                int w = winw, h = winh;
+                winw = 0;
+                resize_window(w, h);
+            }
+            XSetWindowBackground(dpy, win, BG_RGB);
+            dirty = 1;
+        }
+        if (blink && focused && now - blink_t0 >= 530) {   /* blinking cursor */
+            blink_on = !blink_on;
+            blink_t0 = now;
+            dirty = 1;
+        }
         int anim = animating();
         struct timeval tv, *tvp = NULL;
-        if (dirty || anim) {
-            double wait = 16 - (now - last_draw);
+        double wait = 1e9;
+        if (dirty || anim) wait = 16 - (now - last_draw);
+        if (blink && focused) {
+            double bw = blink_t0 + 530 - now;
+            if (bw < wait) wait = bw;
+        }
+        if (wait < 1e9) {
             if (wait < 0) wait = 0;
-            tv.tv_sec = 0;
-            tv.tv_usec = (long)(wait * 1000);
+            tv.tv_sec = (long)(wait / 1000);
+            tv.tv_usec = (long)(fmod(wait, 1000) * 1000);
             tvp = &tv;
         }
         if (XEventsQueued(dpy, QueuedAfterFlush)) { tv.tv_sec = 0; tv.tv_usec = 0; tvp = &tv; }
@@ -1454,7 +1627,7 @@ int main(int argc, char **argv) {
         if (r > 0 && FD_ISSET(pty, &fds)) {
             for (int k = 0; k < 8; k++) {
                 ssize_t n = read(pty, rbuf, sizeof rbuf);
-                if (n > 0) { process(rbuf, n); continue; }
+                if (n > 0) { process(rbuf, n); blink_on = 1; blink_t0 = now_ms(); continue; }
                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) goto out;   /* the shell ended */
                 break;
             }
