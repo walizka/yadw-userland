@@ -2,5 +2,9 @@
 export SHELL=/usr/local/bin/yadwsh
 export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
 export GTK_THEME=Adwaita:dark
+# a session bus: without one Firefox, Thunar and other GTK apps wait for it at start
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-launch >/dev/null; then
+    eval "$(dbus-launch --sh-syntax --exit-with-session)"
+fi
 command -v yadwos-clipd >/dev/null && yadwos-clipd &
 exec yadwde

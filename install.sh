@@ -13,10 +13,11 @@ R=${R%/}
 
 env ASSUME_ALWAYS_YES=yes pkg ${R:+-r "$R"} install -q \
     xorg-minimal xinit xauth st libXft cairo pango librsvg2-rust \
-    papirus-icon-theme adwaita-icon-theme noto-basic noto-sans-sc noto-emoji dejavu thunar
+    papirus-icon-theme adwaita-icon-theme noto-basic noto-sans-sc noto-emoji dejavu thunar dbus
 
 [ -x de/yadwde ] && [ -x apps/yadw-about ] && [ -x apps/yadw-term ] || make
 make install DESTDIR="$R"
+[ -z "${R#/}" ] && fc-cache -f >/dev/null 2>&1
 
 H=$(pw ${R:+-R "$R"} usershow "$U" | cut -d: -f9)
 UID_=$(pw ${R:+-R "$R"} usershow "$U" | cut -d: -f3)
