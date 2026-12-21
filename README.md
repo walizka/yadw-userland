@@ -50,9 +50,16 @@ Super or Alt (QEMU often keeps Super for the host):
 
 - **yadw-settings**: System Settings (Y menu, dock gear, or the desktop's right-click menu).
   Appearance: accent color, animation speed (Normal, Fast, Off). Wallpaper: previews of all five.
-  Dock: icon size with a live preview, magnification. Terminal: color theme, text size, cursor shape,
-  blinking, see-through background. Network: addresses and the Wi-Fi driver. About.
-  Changes apply at once: the desktop and open terminals reload their settings.
+  Display: resolution (live with a real graphics driver, at the next start on the UEFI framebuffer).
+  Dock: icon size with a live preview, magnification. Sound: volume, mute, output device.
+  Keyboard & Mouse: layout, key repeat, pointer speed, natural scrolling. Terminal: color theme, text size,
+  cursor shape, blinking, see-through background. Network: addresses and the Wi-Fi driver.
+  Date & Time: 24-hour clock, date in the top bar, time zone, automatic time. Users & Login: automatic login,
+  password. About. Changes apply at once: the desktop and open terminals reload their settings.
+  System changes (resolution, time zone, ...) go through `yadw-admin`, which doas lets the wheel group run.
+- **yadw-login**: the login screen: clock, the computer's users, password, Restart and Shut Down.
+  It starts the X server itself (service `yadw_login`), checks the password with PAM and starts the
+  user's `~/.xinitrc`; after Log Out it comes back. `yadw_login_autologin=USER` in rc.conf skips it once at start.
 - **yadw-term**: the yadwOS terminal. Real scrollback (10,000 lines): the mouse wheel scrolls it
   smoothly, with a scroll bar that fades in. Shift+PageUp/PageDown and Shift+Home/End also scroll;
   typing jumps back down. In full-screen apps (top, less, vim) the wheel moves through them.
@@ -86,7 +93,8 @@ On yadwOS PC or FreeBSD 15 with X, as root:
 ```
 
 This installs the packages it needs (cairo, pango, librsvg, Xft, Papirus icons, Noto fonts with Chinese and emoji,
-Thunar), builds and installs `yadwde`, `yadw-term` and `yadw-about`, the yadw icon theme, and sets up the user's `~/.xinitrc` and GTK dark theme.
+Thunar), builds and installs `yadwde`, `yadw-term`, `yadw-about`, `yadw-settings` and `yadw-login`, the yadw icon theme,
+turns the login screen on, and sets up the user's `~/.xinitrc` and GTK dark theme.
 
 To build only: `make` (needs libX11, Xcomposite, Xdamage, Xfixes, Xrender, Xcursor, Xft, cairo, pango, librsvg).
 

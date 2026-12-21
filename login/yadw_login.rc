@@ -1,0 +1,22 @@
+#!/bin/sh
+# PROVIDE: yadw_login
+# REQUIRE: LOGIN dbus
+# KEYWORD: shutdown
+#
+# The yadwOS login screen. In /etc/rc.conf:
+#   yadw_login_enable="YES"
+#   yadw_login_autologin="jadwiga"    log this user in without asking when the computer starts (optional)
+. /etc/rc.subr
+
+name=yadw_login
+rcvar=yadw_login_enable
+load_rc_config $name
+: ${yadw_login_enable:=NO}
+: ${yadw_login_autologin:=}
+
+pidfile=/var/run/yadw-login.pid
+procname=/usr/local/sbin/yadw-login
+command=/usr/sbin/daemon
+command_args="-f -p $pidfile $procname ${yadw_login_autologin:+-a $yadw_login_autologin}"
+
+run_rc_command "$1"

@@ -206,6 +206,8 @@ static double last_paint, last_real, frame_dt = 16, start_t0, wall_t0;
 static int dock_icon = 52;
 static double dock_mag = 0.55, anim_speed = 1;
 static unsigned accent_rgb = 0x1f9ed1;
+static int clock24 = 1, show_date = 1, natural_scroll = 0;
+static char kb_layout[16] = "", key_repeat[8] = "normal", pointer_speed[8] = "normal";
 static volatile sig_atomic_t reload_wanted;
 
 static Client *clients, *dying, *focused;
@@ -1880,6 +1882,12 @@ static void load_settings(void) {
         else if (!strncmp(line, "dock_size=", 10)) dock_icon = clampi(atoi(line + 10), 36, 72);
         else if (!strncmp(line, "magnify=", 8)) dock_mag = atoi(line + 8) ? 0.55 : 0;
         else if (!strncmp(line, "accent=", 7)) accent_rgb = (unsigned)strtoul(line + 7 + (line[7] == '#'), NULL, 16) & 0xffffff;
+        else if (!strncmp(line, "clock24=", 8)) clock24 = atoi(line + 8) != 0;
+        else if (!strncmp(line, "show_date=", 10)) show_date = atoi(line + 10) != 0;
+        else if (!strncmp(line, "natural=", 8)) natural_scroll = atoi(line + 8) != 0;
+        else if (!strncmp(line, "keyboard=", 9)) sscanf(line + 9, "%15[a-z]", kb_layout);
+        else if (!strncmp(line, "repeat=", 7)) sscanf(line + 7, "%7[a-z]", key_repeat);
+        else if (!strncmp(line, "pointer=", 8)) sscanf(line + 8, "%7[a-z]", pointer_speed);
         else if (!strncmp(line, "animations=", 11))
             set_anim_speed(!strncmp(line + 11, "fast", 4) ? 1.8 : !strncmp(line + 11, "off", 3) ? 14 : 1);
     fclose(f);
@@ -1894,12 +1902,31 @@ static void save_settings(void) {
     if (!f) return;
     fprintf(f, "wallpaper=%d\ndock_size=%d\nmagnify=%d\naccent=%06x\nanimations=%s\n", wall_style, dock_icon,
             dock_mag > 0, accent_rgb, anim_speed > 5 ? "off" : anim_speed > 1.2 ? "fast" : "normal");
+    fprintf(f, "clock24=%d\nshow_date=%d\nnatural=%d\nrepeat=%s\npointer=%s\n", clock24, show_date, natural_scroll,
+            key_repeat, pointer_speed);
+    if (kb_layout[0]) fprintf(f, "keyboard=%s\n", kb_layout);
     fclose(f);
+}
+
+/* keyboard layout, key repeat, pointer speed and natural scrolling, through the X tools */
+static void apply_input(void) {
+    char cmd[1024];
+    const char *rate = !strcmp(key_repeat, "slow") ? "500 20" : !strcmp(key_repeat, "fast") ? "220 45" : "350 30";
+    const char *accel = !strcmp(pointer_speed, "slow") ? "-0.5" : !strcmp(pointer_speed, "fast") ? "0.6" : "0";
+    snprintf(cmd, sizeof cmd,
+             "%s%s%s xset r rate %s 2>/dev/null; command -v xinput >/dev/null && for d in $(xinput list --id-only); do "
+             "xinput set-prop $d 'libinput Accel Speed' %s 2>/dev/null; "
+             "xinput set-prop $d 'libinput Natural Scrolling Enabled' %d 2>/dev/null; done",
+             kb_layout[0] ? "setxkbmap -layout " : "", kb_layout, kb_layout[0] ? " 2>/dev/null;" : "", rate, accel,
+             natural_scroll);
+    spawn(cmd);
 }
 
 static void reload_settings(void) {
     int old_wall = wall_style;
     load_settings();
+    tzset();                                     /* the time zone may have changed */
+    apply_input();
     if (wall_style != old_wall) {               /* cross-fade to the new wallpaper */
         if (wall_old) cairo_surface_destroy(wall_old);
         wall_old = wall;
@@ -2274,7 +2301,11 @@ static void clock_text(char *out, size_t n) {
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
-    snprintf(out, n, "%s %d %s   %02d:%02d", days[tm.tm_wday], tm.tm_mday, mons[tm.tm_mon], tm.tm_hour, tm.tm_min);
+    char hm[16];
+    if (clock24) snprintf(hm, sizeof hm, "%02d:%02d", tm.tm_hour, tm.tm_min);
+    else snprintf(hm, sizeof hm, "%d:%02d %s", (tm.tm_hour + 11) % 12 + 1, tm.tm_min, tm.tm_hour < 12 ? "AM" : "PM");
+    if (show_date) snprintf(out, n, "%s %d %s   %s", days[tm.tm_wday], tm.tm_mday, mons[tm.tm_mon], hm);
+    else snprintf(out, n, "%s", hm);
 }
 
 static int battery(int *charging) {
@@ -3211,6 +3242,7 @@ int main(int argc, char **argv) {
 
     make_shadow();
     load_settings();
+    apply_input();
     wall = make_wallpaper(wall_style);
     load_apps();
     load_pins();

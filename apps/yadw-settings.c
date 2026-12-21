@@ -22,6 +22,8 @@
 #include <net/if.h>
 #include <pango/pangocairo.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,13 +32,14 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <pwd.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "../common/wallpaper.h"
 
 #define W        800
-#define H        540
+#define H        560
 #define SIDE     210
 #define FONT     "Noto Sans 10"
 #define FONT_B   "Noto Sans Bold 10"
@@ -78,7 +81,10 @@ static struct {
     int wall, dock, magnify, anim, accent;          /* dock: index in DOCK_SIZES, anim: index in ANIMS */
     int ttheme, tsize, tcursor, tblink, topacity;   /* topacity: index in OPACITIES */
     char tfont[128];
-} S = { 0, 1, 1, 0, 0, 0, 12, 0, 1, 0, "Noto Sans Mono" };
+    int clock24, show_date, natural, repeat, pointer;  /* repeat, pointer: index in SPEEDS */
+    char keyboard[16];
+} S = { 0, 1, 1, 0, 0, 0, 12, 0, 1, 0, "Noto Sans Mono", 1, 1, 0, 1, 1, "" };
+static const char *SPEEDS[] = { "slow", "normal", "fast" };
 
 static void cfg_path(char *out, size_t n, const char *dir, const char *file) {
     snprintf(out, n, "%s/.config/%s%s%s", getenv("HOME") ? getenv("HOME") : ".", dir, file ? "/" : "", file ? file : "");
@@ -99,6 +105,12 @@ static void load(void) {
             S.dock = px <= 46 ? 0 : px >= 60 ? 2 : 1;
         } else if (!strcmp(line, "magnify")) S.magnify = atoi(v) != 0;
         else if (!strcmp(line, "animations")) S.anim = !strcmp(v, "fast") ? 1 : !strcmp(v, "off") ? 2 : 0;
+        else if (!strcmp(line, "clock24")) S.clock24 = atoi(v) != 0;
+        else if (!strcmp(line, "show_date")) S.show_date = atoi(v) != 0;
+        else if (!strcmp(line, "natural")) S.natural = atoi(v) != 0;
+        else if (!strcmp(line, "keyboard")) snprintf(S.keyboard, sizeof S.keyboard, "%s", v);
+        else if (!strcmp(line, "repeat")) { for (int i = 0; i < 3; i++) if (!strcmp(v, SPEEDS[i])) S.repeat = i; }
+        else if (!strcmp(line, "pointer")) { for (int i = 0; i < 3; i++) if (!strcmp(v, SPEEDS[i])) S.pointer = i; }
         else if (!strcmp(line, "accent")) {
             unsigned c = (unsigned)strtoul(v + (v[0] == '#'), NULL, 16);
             for (int i = 0; i < NACC; i++) if (ACCENTS[i].rgb == c) S.accent = i;
@@ -127,15 +139,21 @@ static void load(void) {
     if (S.tsize > 24) S.tsize = 24;
 }
 
+/* Tell running programs of this user called NAME to reload their settings (SIGUSR1). Not pkill: on
+ * FreeBSD it leaves out its own parents, and yadwde is the parent of this app when the dock starts it. */
 static void signal_apps(const char *name) {
-    pid_t p = fork();
-    if (p == 0) {
-        int nul = open("/dev/null", 1);
-        if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
-        execlp("pkill", "pkill", "-USR1", "-x", name, (char *)NULL);
-        _exit(1);
+    FILE *p = popen("ps -x -o pid= -o uid= -o comm=", "r");
+    if (!p) return;
+    char line[256];
+    uid_t me = getuid();
+    while (fgets(line, sizeof line, p)) {
+        long pid;
+        unsigned long uid;
+        char comm[128];
+        if (sscanf(line, "%ld %lu %127s", &pid, &uid, comm) == 3 && uid == me && !strcmp(comm, name) && pid != getpid())
+            kill((pid_t)pid, SIGUSR1);
     }
-    if (p > 0) waitpid(p, NULL, 0);
+    pclose(p);
 }
 
 static void save_desktop(void) {
@@ -149,6 +167,9 @@ static void save_desktop(void) {
     if (!f) return;
     fprintf(f, "wallpaper=%d\ndock_size=%d\nmagnify=%d\naccent=%06x\nanimations=%s\n", S.wall, DOCK_SIZES[S.dock],
             S.magnify, ACCENTS[S.accent].rgb, ANIMS[S.anim]);
+    fprintf(f, "clock24=%d\nshow_date=%d\nnatural=%d\nrepeat=%s\npointer=%s\n", S.clock24, S.show_date, S.natural,
+            SPEEDS[S.repeat], SPEEDS[S.pointer]);
+    if (S.keyboard[0]) fprintf(f, "keyboard=%s\n", S.keyboard);
     fclose(f);
     signal_apps("yadwde");
 }
@@ -260,7 +281,9 @@ static void draw_icon(cairo_t *cr, const char *name, double x, double y, int siz
 }
 
 /* ---------------------------------------------------------------- hit areas (rebuilt every frame) */
-enum { H_SECTION, H_ACCENT, H_ANIM, H_WALL, H_DOCK, H_MAG, H_TTHEME, H_TSIZE, H_TCURSOR, H_TBLINK, H_TOPAC, H_ABOUT, H_TERM };
+enum { H_SECTION, H_ACCENT, H_ANIM, H_WALL, H_DOCK, H_MAG, H_TTHEME, H_TSIZE, H_TCURSOR, H_TBLINK, H_TOPAC, H_ABOUT, H_TERM,
+       H_RES, H_RESTART, H_VOLUME, H_MUTE, H_SOUNDDEV, H_LAYOUT, H_REPEAT, H_POINTER, H_NATURAL, H_CLOCK24, H_DATE,
+       H_NTP, H_ZONE, H_AUTOLOGIN, H_PASSWD };
 typedef struct { double x, y, w, h; int kind, val; } Hit;
 static Hit hits[128];
 static int nhits;
@@ -281,9 +304,14 @@ static int hit_at(int x, int y) {
 static const struct { const char *name, *icon, *key; } SECTIONS[] = {
     { "Appearance", "preferences-desktop-theme", "appearance" },
     { "Wallpaper", "preferences-desktop-wallpaper", "wallpaper" },
+    { "Display", "preferences-desktop-display", "display" },
     { "Dock", "preferences-desktop-dock", "dock" },
+    { "Sound", "multimedia-volume-control", "sound" },
+    { "Keyboard & Mouse", "preferences-desktop-keyboard", "keyboard" },
     { "Terminal", "utilities-terminal", "terminal" },
     { "Network", "preferences-system-network", "network" },
+    { "Date & Time", "preferences-system-time", "datetime" },
+    { "Users & Login", "system-users", "users" },
     { "About", "yadwos", "about" },
 };
 #define NSEC (int)(sizeof SECTIONS / sizeof *SECTIONS)
@@ -592,6 +620,404 @@ static void sec_about(cairo_t *cr, double x, double y, double w) {
     text(cr, "More Info...", FONT_B, x + w / 2, y + 365, 0xffffff, 1, 1, 0);
 }
 
+/* ---------------------------------------------------------------- running things */
+static void spawn_argv(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        if (fork() == 0) { execvp(argv[0], argv); _exit(127); }
+        _exit(0);
+    }
+    if (p > 0) waitpid(p, NULL, 0);
+}
+
+/* runs a program and waits; returns its exit status (0 = it worked) */
+static int run_quiet(const char *prog, ...) {
+    char *argv[12];
+    int n = 0;
+    va_list ap;
+    va_start(ap, prog);
+    argv[n++] = (char *)prog;
+    for (char *a; n < 11 && (a = va_arg(ap, char *));) argv[n++] = a;
+    va_end(ap);
+    argv[n] = NULL;
+    pid_t p = fork();
+    if (p == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        execvp(prog, argv);
+        _exit(127);
+    }
+    int st = 1;
+    if (p > 0) waitpid(p, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+/* the first line a command prints */
+static void read_cmd(const char *cmd, char *out, size_t n) {
+    out[0] = 0;
+    FILE *p = popen(cmd, "r");
+    if (!p) return;
+    if (!fgets(out, (int)n, p)) out[0] = 0;
+    pclose(p);
+    out[strcspn(out, "\n")] = 0;
+}
+
+/* a short message at the bottom of the window that fades out */
+static char toast_msg[160];
+static double toast_t0 = -1e9;
+static int toast_bad;
+static void toast(const char *m, int bad) {
+    snprintf(toast_msg, sizeof toast_msg, "%s", m);
+    toast_t0 = now_ms();
+    toast_bad = bad;
+}
+static void draw_toast(cairo_t *cr) {
+    double age = now_ms() - toast_t0;
+    if (age > 3200 || !toast_msg[0]) return;
+    animating = 1;
+    double a = age < 200 ? age / 200 : age > 2700 ? (3200 - age) / 500 : 1;
+    PangoLayout *l = pango_cairo_create_layout(cr);
+    PangoFontDescription *fd = pango_font_description_from_string(FONT);
+    pango_layout_set_font_description(l, fd);
+    pango_layout_set_text(l, toast_msg, -1);
+    int tw, th;
+    pango_layout_get_pixel_size(l, &tw, &th);
+    double w = tw + 40, x = SIDE + (W - SIDE - w) / 2, y = H - 52 + (1 - a) * 8;
+    rrect(cr, x, y, w, 34, 17);
+    col(cr, toast_bad ? 0x8a2f35 : 0x2f3740, 0.96 * a);
+    cairo_fill(cr);
+    cairo_move_to(cr, x + 20, y + 17 - th / 2.0);
+    col(cr, TXT, a);
+    pango_cairo_show_layout(cr, l);
+    pango_font_description_free(fd);
+    g_object_unref(l);
+    cairo_new_path(cr);
+}
+
+/* system changes go through yadw-admin as root (doas lets the wheel group run it without a password) */
+static int admin(const char *what, const char *value, const char *ok_msg) {
+    int r = run_quiet("doas", "-n", "/usr/local/libexec/yadw-admin", what, value, NULL);
+    if (r == 0) toast(ok_msg, 0);
+    else toast("That needs an administrator: your account isn't in the wheel group", 1);
+    return r == 0;
+}
+
+/* a list of choices, one per row, with a check mark on the chosen one */
+static double list_rows(cairo_t *cr, double x, double y, double w, const char **labels, const char **subs, int n,
+                        int sel, int kind, int hover_base) {
+    double rh = 32;
+    card(cr, x, y, w, n * rh + 8);
+    for (int i = 0; i < n; i++) {
+        double ry = y + 4 + i * rh;
+        int hov = hit(x, ry, w, rh, kind, i);
+        approach(&hover_a[hover_base + i], hov ? 1 : 0, 50);
+        if (hover_a[hover_base + i] > 0.01) {
+            rrect(cr, x + 4, ry, w - 8, rh, 7);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.05 * hover_a[hover_base + i]);
+            cairo_fill(cr);
+        }
+        text(cr, labels[i], i == sel ? FONT_B : FONT, x + 18, ry + rh / 2, TXT, 1, 0, 0);
+        if (subs && subs[i]) text(cr, subs[i], FONT_S, x + w - 46, ry + rh / 2, TXT2, 1, 2, 0);
+        if (i == sel) {
+            cairo_move_to(cr, x + w - 30, ry + rh / 2);
+            cairo_line_to(cr, x + w - 25, ry + rh / 2 + 5);
+            cairo_line_to(cr, x + w - 16, ry + rh / 2 - 6);
+            col(cr, accent(), 1);
+            cairo_set_line_width(cr, 2.5);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            cairo_stroke(cr);
+        }
+    }
+    return y + n * rh + 8;
+}
+
+/* ---------------------------------------------------------------- Display */
+static const char *EFI_SIZES[] = { "1280x720", "1280x800", "1366x768", "1440x900", "1600x900", "1920x1080", "2560x1440" };
+#define NEFI (int)(sizeof EFI_SIZES / sizeof *EFI_SIZES)
+static char rr_modes[12][24];
+static int n_rr = -1, rr_cur, res_pending = -1;
+static char efi_cur[24];
+
+static void load_display(void) {
+    if (n_rr >= 0) return;
+    n_rr = 0;
+    FILE *p = popen("xrandr -q 2>/dev/null", "r");
+    char line[256];
+    while (p && fgets(line, sizeof line, p) && n_rr < 12) {
+        int w, h;
+        if (line[0] == ' ' && sscanf(line, " %dx%d", &w, &h) == 2) {
+            snprintf(rr_modes[n_rr], sizeof rr_modes[0], "%dx%d", w, h);
+            int dup = 0;
+            for (int i = 0; i < n_rr; i++) dup |= !strcmp(rr_modes[i], rr_modes[n_rr]);
+            if (dup) continue;
+            if (strchr(line, '*')) rr_cur = n_rr;
+            n_rr++;
+        }
+    }
+    if (p) pclose(p);
+    read_cmd("sysrc -n -f /boot/loader.conf efi_max_resolution 2>/dev/null", efi_cur, sizeof efi_cur);
+}
+
+static void activate_res(int i) {
+    if (n_rr > 1) {                                   /* the graphics driver can change it now */
+        if (run_quiet("xrandr", "-s", rr_modes[i], NULL) == 0) { rr_cur = i; toast("Screen resolution changed", 0); }
+        else toast("The screen didn't accept that resolution", 1);
+        return;
+    }
+    if (admin("resolution", EFI_SIZES[i], "Takes effect when you restart")) {
+        snprintf(efi_cur, sizeof efi_cur, "%s", EFI_SIZES[i]);
+        res_pending = i;
+    }
+}
+
+static void sec_display(cairo_t *cr, double x, double y, double w) {
+    load_display();
+    char now[64];
+    snprintf(now, sizeof now, "%d \xc3\x97 %d", DisplayWidth(dpy, scr), DisplayHeight(dpy, scr));
+    card(cr, x, y, w, 62);
+    draw_icon(cr, "preferences-desktop-display", x + 14, y + 11, 40, 1);
+    text(cr, "Built-in display", FONT_B, x + 66, y + 22, TXT, 1, 0, 0);
+    text(cr, now, FONT, x + 66, y + 42, TXT2, 1, 0, 0);
+    text(cr, "Resolution", FONT_B, x + 4, y + 86, TXT, 1, 0, 0);
+    const char *labels[12], *subs[12];
+    int n, sel;
+    if (n_rr > 1) {
+        n = n_rr > 8 ? 8 : n_rr;
+        for (int i = 0; i < n; i++) { labels[i] = rr_modes[i]; subs[i] = i == 0 ? "Best" : NULL; }
+        sel = rr_cur;
+    } else {
+        n = NEFI;
+        sel = -1;
+        for (int i = 0; i < n; i++) {
+            labels[i] = EFI_SIZES[i];
+            subs[i] = NULL;
+            if (!strcmp(efi_cur, EFI_SIZES[i])) sel = i;
+        }
+    }
+    double yy = list_rows(cr, x, y + 102, w, labels, subs, n, sel, H_RES, 80);
+    if (n_rr <= 1) {
+        text(cr, "This graphics driver sets the size when the computer starts.", FONT_S, x + 4, yy + 16, TXT2, 1, 0, 0);
+        if (res_pending >= 0) {
+            int hov = hit(x + w - 130, yy + 4, 130, 28, H_RESTART, 0);
+            rrect(cr, x + w - 130, yy + 4, 130, 28, 8);
+            col(cr, accent(), hov ? 1 : 0.85);
+            cairo_fill(cr);
+            text(cr, "Restart Now", FONT_B, x + w - 65, yy + 18, 0xffffff, 1, 1, 0);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- Sound */
+static char sound_names[8][96], sound_units[8][4];
+static int n_snd, snd_default = -1, snd_loaded, muted;
+static double volume = -1, vol_x, vol_w, vol_shown = -1;
+
+static void load_sound(void) {
+    if (snd_loaded) return;
+    snd_loaded = 1;
+    n_snd = 0;
+    FILE *f = fopen("/dev/sndstat", "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f) && n_snd < 8) {
+        int unit;
+        if (sscanf(line, "pcm%d:", &unit) != 1) continue;
+        char *a = strchr(line, '<'), *b = a ? strchr(a, '>') : NULL;
+        snprintf(sound_names[n_snd], sizeof sound_names[0], "%.*s", a && b ? (int)(b - a - 1) : 20, a && b ? a + 1 : line);
+        snprintf(sound_units[n_snd], sizeof sound_units[0], "%d", unit);
+        if (strstr(line, "default")) snd_default = n_snd;
+        n_snd++;
+    }
+    if (f) fclose(f);
+    char v[64];
+    read_cmd("mixer -o vol.volume 2>/dev/null", v, sizeof v);
+    char *eq = strchr(v, '=');
+    volume = eq ? atof(eq + 1) : atof(v);
+    read_cmd("mixer -o vol.mute 2>/dev/null", v, sizeof v);
+    eq = strchr(v, '=');
+    muted = eq ? atoi(eq + 1) : 0;
+}
+
+static void set_volume(double v) {
+    char arg[32];
+    volume = v;
+    snprintf(arg, sizeof arg, "vol.volume=%.2f", v);
+    run_quiet("mixer", arg, NULL);
+    if (muted && v > 0) { run_quiet("mixer", "vol.mute=0", NULL); muted = 0; }
+}
+
+static void set_mute(int m) {
+    run_quiet("mixer", m ? "vol.mute=1" : "vol.mute=0", NULL);
+    muted = m;
+}
+
+static void sec_sound(cairo_t *cr, double x, double y, double w) {
+    load_sound();
+    if (!n_snd) {
+        card(cr, x, y, w, 90);
+        draw_icon(cr, "multimedia-volume-control", x + 16, y + 21, 48, 0.5);
+        text(cr, "No sound card found", FONT_B, x + 80, y + 36, TXT, 1, 0, 0);
+        text(cr, "Under QEMU, start yadwOS with run-yadwos.sh: it adds a sound card.", FONT_S, x + 80, y + 56, TXT2, 1, 0, (int)w - 100);
+        return;
+    }
+    card(cr, x, y, w, 120);
+    text(cr, "Output volume", FONT, x + 18, y + 28, TXT, 1, 0, 0);
+    vol_x = x + 56;
+    vol_w = w - 56 - 70;
+    if (vol_shown < 0) vol_shown = volume;
+    approach(&vol_shown, muted ? 0 : volume, 35);
+    double ty = y + 64;
+    hit(vol_x - 10, ty - 14, vol_w + 20, 28, H_VOLUME, 0);
+    draw_icon(cr, "multimedia-volume-control", x + 16, ty - 14, 28, muted ? 0.4 : 1);
+    rrect(cr, vol_x, ty - 3, vol_w, 6, 3);
+    col(cr, 0x3a424c, 1);
+    cairo_fill(cr);
+    rrect(cr, vol_x, ty - 3, vol_w * vol_shown, 6, 3);
+    col(cr, accent(), 1);
+    cairo_fill(cr);
+    cairo_arc(cr, vol_x + vol_w * vol_shown, ty, 10, 0, 2 * M_PI);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_fill(cr);
+    char pct[16];
+    snprintf(pct, sizeof pct, "%d%%", (int)lround((muted ? 0 : volume) * 100));
+    text(cr, pct, FONT_B, x + w - 18, ty, TXT, 1, 2, 0);
+    text(cr, "Mute", FONT, x + 18, y + 100, TXT, 1, 0, 0);
+    toggle(cr, x + w - 18 - 44, y + 87, muted, H_MUTE, 7);
+    text(cr, "Output device", FONT_B, x + 4, y + 146, TXT, 1, 0, 0);
+    const char *labels[8];
+    for (int i = 0; i < n_snd; i++) labels[i] = sound_names[i];
+    list_rows(cr, x, y + 162, w, labels, NULL, n_snd, snd_default, H_SOUNDDEV, 90);
+}
+
+/* ---------------------------------------------------------------- Keyboard & Mouse */
+static const struct { const char *code, *name; } LAYOUTS[] = {
+    { "us", "English (US)" }, { "pl", "Polish" }, { "gb", "English (UK)" }, { "de", "German" },
+    { "fr", "French" }, { "es", "Spanish" }, { "ua", "Ukrainian" },
+};
+#define NLAY (int)(sizeof LAYOUTS / sizeof *LAYOUTS)
+
+static void sec_keyboard(cairo_t *cr, double x, double y, double w) {
+    text(cr, "Keyboard layout", FONT_B, x + 4, y + 8, TXT, 1, 0, 0);
+    const char *labels[NLAY], *subs[NLAY];
+    int sel = 0;
+    for (int i = 0; i < NLAY; i++) {
+        labels[i] = LAYOUTS[i].name;
+        subs[i] = LAYOUTS[i].code;
+        if (!strcmp(S.keyboard, LAYOUTS[i].code)) sel = i;
+    }
+    double yy = list_rows(cr, x, y + 22, w, labels, subs, NLAY, sel, H_LAYOUT, 100) + 14;
+    card(cr, x, yy, w, 3 * 50 + 6);
+    static const char *sp[] = { "Slow", "Normal", "Fast" };
+    text(cr, "Key repeat", FONT, x + 18, yy + 28, TXT, 1, 0, 0);
+    segmented(cr, x + w - 18 - 240, yy + 13, 240, sp, 3, S.repeat, H_REPEAT, 8);
+    text(cr, "Pointer speed", FONT, x + 18, yy + 78, TXT, 1, 0, 0);
+    segmented(cr, x + w - 18 - 240, yy + 63, 240, sp, 3, S.pointer, H_POINTER, 9);
+    row_label(cr, x + 18, yy + 128, "Natural scrolling", "Content moves with your fingers");
+    toggle(cr, x + w - 18 - 44, yy + 115, S.natural, H_NATURAL, 10);
+}
+
+/* ---------------------------------------------------------------- Date & Time */
+static const struct { const char *zone, *name; } ZONES[] = {
+    { "Europe/Warsaw", "Warsaw" }, { "Europe/London", "London" }, { "Europe/Berlin", "Berlin" },
+    { "Europe/Kyiv", "Kyiv" }, { "America/New_York", "New York" }, { "America/Los_Angeles", "Los Angeles" },
+    { "Asia/Tokyo", "Tokyo" }, { "UTC", "UTC" },
+};
+#define NZONE (int)(sizeof ZONES / sizeof *ZONES)
+static char cur_zone[64];
+static int ntp_on = -1;
+
+static void sec_datetime(cairo_t *cr, double x, double y, double w) {
+    if (ntp_on < 0) {
+        char v[32];
+        read_cmd("sysrc -n ntpd_enable 2>/dev/null", v, sizeof v);
+        ntp_on = !strcasecmp(v, "YES");
+        FILE *f = fopen("/var/db/zoneinfo", "r");
+        if (f) { if (fgets(cur_zone, sizeof cur_zone, f)) cur_zone[strcspn(cur_zone, "\n")] = 0; fclose(f); }
+    }
+    tzset();
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char big[32], date[64];
+    if (S.clock24) strftime(big, sizeof big, "%H:%M:%S", &tm);
+    else strftime(big, sizeof big, "%I:%M:%S %p", &tm);
+    strftime(date, sizeof date, "%A, %d %B %Y", &tm);
+    animating = 1;                                    /* the clock ticks */
+    card(cr, x, y, w, 64);
+    text(cr, big, "Noto Sans Bold 20", x + 18, y + 24, TXT, 1, 0, 0);
+    text(cr, date, FONT, x + 18, y + 48, TXT2, 1, 0, 0);
+    double yy = y + 76;
+    card(cr, x, yy, w, 3 * 50 + 6);
+    text(cr, "24-hour time", FONT, x + 18, yy + 28, TXT, 1, 0, 0);
+    toggle(cr, x + w - 18 - 44, yy + 15, S.clock24, H_CLOCK24, 11);
+    text(cr, "Show the date in the top bar", FONT, x + 18, yy + 78, TXT, 1, 0, 0);
+    toggle(cr, x + w - 18 - 44, yy + 65, S.show_date, H_DATE, 12);
+    row_label(cr, x + 18, yy + 128, "Set time automatically", "From the internet (NTP)");
+    toggle(cr, x + w - 18 - 44, yy + 115, ntp_on, H_NTP, 13);
+    yy += 3 * 50 + 22;
+    text(cr, "Time zone", FONT_B, x + 4, yy, TXT, 1, 0, 0);
+    const char *labels[NZONE], *subs[NZONE];
+    int sel = -1;
+    for (int i = 0; i < NZONE; i++) {
+        labels[i] = ZONES[i].name;
+        subs[i] = ZONES[i].zone;
+        if (!strcmp(cur_zone, ZONES[i].zone)) sel = i;
+    }
+    /* two columns of zones, to fit */
+    double cw = (w - 12) / 2;
+    list_rows(cr, x, yy + 14, cw, labels, NULL, NZONE / 2, sel, H_ZONE, 110);
+    const char *l2[NZONE / 2];
+    for (int i = 0; i < NZONE / 2; i++) l2[i] = labels[NZONE / 2 + i];
+    int nh = nhits;
+    list_rows(cr, x + cw + 12, yy + 14, cw, l2, NULL, NZONE / 2, sel >= NZONE / 2 ? sel - NZONE / 2 : -1, H_ZONE, 120);
+    for (int i = nh; i < nhits; i++) hits[i].val += NZONE / 2;
+    (void)subs;
+}
+
+/* ---------------------------------------------------------------- Users & Login */
+static int autologin_on = -1;
+
+static void sec_users(cairo_t *cr, double x, double y, double w) {
+    struct passwd *pw = getpwuid(getuid());
+    char full[128] = "";
+    if (pw && pw->pw_gecos) snprintf(full, sizeof full, "%.*s", (int)strcspn(pw->pw_gecos, ","), pw->pw_gecos);
+    char *amp = strchr(full, '&');
+    if (amp && pw) {
+        char rest[128];
+        snprintf(rest, sizeof rest, "%s", amp + 1);
+        snprintf(amp, sizeof full - (size_t)(amp - full), "%c%s%s", toupper((unsigned char)pw->pw_name[0]), pw->pw_name + 1, rest);
+    }
+    if (autologin_on < 0) {
+        char v[64];
+        read_cmd("sysrc -n yadw_login_autologin 2>/dev/null", v, sizeof v);
+        autologin_on = pw && !strcmp(v, pw->pw_name);
+    }
+    card(cr, x, y, w, 96);
+    /* the avatar: the first letter on an accent circle */
+    cairo_arc(cr, x + 52, y + 48, 32, 0, 2 * M_PI);
+    col(cr, accent(), 1);
+    cairo_fill(cr);
+    char initial[8] = "?";
+    const char *nm = full[0] ? full : pw ? pw->pw_name : "?";
+    snprintf(initial, sizeof initial, "%c", (char)toupper((unsigned char)nm[0]));
+    text(cr, initial, "Noto Sans Bold 22", x + 52, y + 48, 0xffffff, 1, 1, 0);
+    text(cr, full[0] ? full : pw ? pw->pw_name : "", "Noto Sans Bold 14", x + 100, y + 38, TXT, 1, 0, 0);
+    char sub[160];
+    snprintf(sub, sizeof sub, "%s  \xc2\xb7  Administrator", pw ? pw->pw_name : "");
+    text(cr, sub, FONT, x + 100, y + 62, TXT2, 1, 0, 0);
+    double yy = y + 112;
+    card(cr, x, yy, w, 2 * 52 + 6);
+    row_label(cr, x + 18, yy + 29, "Log in automatically", "Skip the login screen when the computer starts");
+    toggle(cr, x + w - 18 - 44, yy + 16, autologin_on, H_AUTOLOGIN, 14);
+    row_label(cr, x + 18, yy + 81, "Password", "Used on the login screen");
+    int hov = hit(x + w - 18 - 160, yy + 66, 160, 30, H_PASSWD, 0);
+    rrect(cr, x + w - 18 - 160, yy + 66, 160, 30, 8);
+    col(cr, hov ? 0x3a424c : CARD2, 1);
+    cairo_fill(cr);
+    text(cr, "Change Password...", FONT, x + w - 18 - 80, yy + 81, TXT, 1, 1, 0);
+}
+
 /* ---------------------------------------------------------------- frame */
 static void paint(void) {
     nhits = 0;
@@ -604,7 +1030,7 @@ static void paint(void) {
     cairo_rectangle(cr, 0, 0, SIDE, H);
     col(cr, SIDEBG, 1);
     cairo_fill(cr);
-    double sy0 = 58, rowh = 40;
+    double sy0 = 56, rowh = 41;
     double target = sy0 + section * rowh;
     if (sel_y < 0) sel_y = target;
     approach(&sel_y, target, 45);
@@ -634,13 +1060,19 @@ static void paint(void) {
     switch (section) {
     case 0: sec_appearance(cr, cx, by, cwid); break;
     case 1: sec_wallpaper(cr, cx, by, cwid); break;
-    case 2: sec_dock(cr, cx, by, cwid); break;
-    case 3: sec_terminal(cr, cx, by, cwid); break;
-    case 4: sec_network(cr, cx, by, cwid); break;
-    case 5: sec_about(cr, cx, by, cwid); break;
+    case 2: sec_display(cr, cx, by, cwid); break;
+    case 3: sec_dock(cr, cx, by, cwid); break;
+    case 4: sec_sound(cr, cx, by, cwid); break;
+    case 5: sec_keyboard(cr, cx, by, cwid); break;
+    case 6: sec_terminal(cr, cx, by, cwid); break;
+    case 7: sec_network(cr, cx, by, cwid); break;
+    case 8: sec_datetime(cr, cx, by, cwid); break;
+    case 9: sec_users(cr, cx, by, cwid); break;
+    case 10: sec_about(cr, cx, by, cwid); break;
     }
     cairo_pop_group_to_source(cr);
     cairo_paint_with_alpha(cr, content_t);
+    draw_toast(cr);
     if (open_t < 1) {                                  /* fade in from the background when opening */
         cairo_set_source_rgba(cr, ((BG >> 16) & 255) / 255.0, ((BG >> 8) & 255) / 255.0, (BG & 255) / 255.0, 1 - open_t);
         cairo_paint(cr);
@@ -670,6 +1102,34 @@ static void set_section(int s) {
 
 static void activate(Hit *h) {
     switch (h->kind) {
+    case H_RES: activate_res(h->val); break;
+    case H_RESTART: run_quiet("shutdown", "-r", "now", NULL); break;
+    case H_VOLUME: set_volume(h->val / 100.0); break;
+    case H_MUTE: set_mute(h->val); break;
+    case H_SOUNDDEV: admin("sound", sound_units[h->val], "Default sound card changed"); snd_loaded = 0; break;
+    case H_LAYOUT: snprintf(S.keyboard, sizeof S.keyboard, "%s", LAYOUTS[h->val].code); save_desktop(); break;
+    case H_REPEAT: S.repeat = h->val; save_desktop(); break;
+    case H_POINTER: S.pointer = h->val; save_desktop(); break;
+    case H_NATURAL: S.natural = h->val; save_desktop(); break;
+    case H_CLOCK24: S.clock24 = h->val; save_desktop(); break;
+    case H_DATE: S.show_date = h->val; save_desktop(); break;
+    case H_NTP: if (admin("ntp", h->val ? "on" : "off", h->val ? "The time is now set automatically" : "Automatic time is off")) ntp_on = h->val; break;
+    case H_ZONE:
+        if (admin("timezone", ZONES[h->val].zone, "Time zone changed")) { snprintf(cur_zone, sizeof cur_zone, "%s", ZONES[h->val].zone); signal_apps("yadwde"); }
+        break;
+    case H_AUTOLOGIN: {
+        struct passwd *pw = getpwuid(getuid());
+        if (pw && admin("autologin", h->val ? pw->pw_name : "off", h->val ? "You'll be logged in automatically" : "The login screen will ask who you are"))
+            autologin_on = h->val;
+        break;
+    }
+    case H_PASSWD: {
+        char *argv[] = { (char *)"yadw-term", (char *)"-t", (char *)"Change Password", (char *)"-e", (char *)"/bin/sh", (char *)"-c",
+                         (char *)"doas -n /usr/local/libexec/yadw-admin password \"$USER\"; [ $? = 3 ] && passwd; "
+                                 "echo; printf 'Press Enter to close. '; read x", NULL };
+        spawn_argv(argv);
+        break;
+    }
     case H_SECTION: set_section(h->val); return;
     case H_ACCENT: S.accent = h->val; save_desktop(); break;
     case H_ANIM: S.anim = h->val; save_desktop(); break;
@@ -723,10 +1183,24 @@ int main(int argc, char **argv) {
             XNextEvent(dpy, &e);
             switch (e.type) {
             case Expose: dirty = 1; break;
-            case MotionNotify: mx = e.xmotion.x; my = e.xmotion.y; dirty = 1; break;
+            case MotionNotify:
+                mx = e.xmotion.x;
+                my = e.xmotion.y;
+                if ((e.xmotion.state & Button1Mask) && pressed_hit >= 0 && hits[pressed_hit].kind == H_VOLUME) {
+                    double v = (mx - vol_x) / vol_w;
+                    set_volume(v < 0 ? 0 : v > 1 ? 1 : v);
+                }
+                dirty = 1;
+                break;
             case LeaveNotify: mx = my = -1; dirty = 1; break;
             case ButtonPress:
-                if (e.xbutton.button == Button1) pressed_hit = hit_at(e.xbutton.x, e.xbutton.y);
+                if (e.xbutton.button == Button1) {
+                    pressed_hit = hit_at(e.xbutton.x, e.xbutton.y);
+                    if (pressed_hit >= 0 && hits[pressed_hit].kind == H_VOLUME) {
+                        double v = (e.xbutton.x - vol_x) / vol_w;
+                        set_volume(v < 0 ? 0 : v > 1 ? 1 : v);
+                    }
+                }
                 else if (e.xbutton.button == Button4 || e.xbutton.button == Button5) {
                     /* the wheel over the sidebar moves between sections */
                     if (e.xbutton.x < SIDE) set_section(section + (e.xbutton.button == Button5 ? 1 : -1));
@@ -736,7 +1210,7 @@ int main(int argc, char **argv) {
             case ButtonRelease:
                 if (e.xbutton.button == Button1) {
                     int h = hit_at(e.xbutton.x, e.xbutton.y);
-                    if (h >= 0 && h == pressed_hit) activate(&hits[h]);
+                    if (h >= 0 && h == pressed_hit && hits[h].kind != H_VOLUME) activate(&hits[h]);
                     pressed_hit = -1;
                 }
                 dirty = 1;

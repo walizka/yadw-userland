@@ -165,9 +165,25 @@ DOCKG = ('<rect x="26" y="34" width="76" height="46" rx="6" fill="#fff" fill-opa
          '<rect x="59" y="86" width="10" height="10" rx="3" fill="#3fd67a"/><rect x="73" y="86" width="10" height="10" rx="3" fill="#ffb347"/>'
          '<rect x="87" y="86" width="10" height="10" rx="3" fill="#8a5cf0"/>')
 
+DISPLAYG = ('<rect x="24" y="30" width="80" height="54" rx="7" fill="#fff"/>'
+            '<rect x="30" y="36" width="68" height="42" rx="3" fill="#3a7bd5"/>'
+            '<path d="M30,70 l18,-14 l14,10 l12,-8 l24,14 v6 h-68 z" fill="#8fd3ff"/>'
+            '<rect x="56" y="84" width="16" height="10" fill="#fff"/><rect x="44" y="94" width="40" height="6" rx="3" fill="#fff"/>')
+SOUNDG = ('<path d="M30,52 h14 l20,-16 v56 l-20,-16 h-14 z" fill="#fff"/>'
+          '<path d="M74,50 a16,16 0 0 1 0,28 M82,40 a28,28 0 0 1 0,48" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round"/>')
+KEYBG = ('<rect x="20" y="40" width="88" height="50" rx="8" fill="#fff"/>'
+         + ''.join(f'<rect x="{27 + 13*i}" y="{47 + 12*j}" width="9" height="8" rx="2" fill="#6b7686"/>' for j in range(2) for i in range(6))
+         + '<rect x="40" y="73" width="48" height="9" rx="2" fill="#6b7686"/>')
+USERSG = ('<circle cx="52" cy="50" r="14" fill="#fff"/><path d="M26,96 a26,24 0 0 1 52,0 z" fill="#fff"/>'
+          '<circle cx="82" cy="48" r="11" fill="#fff" fill-opacity="0.7"/><path d="M68,74 a22,20 0 0 1 36,22 h-20 z" fill="#fff" fill-opacity="0.7"/>')
+
 APPS = {
     "preferences-desktop-theme": ("#ff9a8b", "#c7509e", PALETTE, ["preferences-desktop-color", "applications-graphics", "yadw-appearance"]),
     "preferences-desktop-dock": ("#7fb2ff", "#4258d9", DOCKG, ["yadw-dock"]),
+    "preferences-desktop-display": ("#6fc3ff", "#2a62c9", DISPLAYG, ["video-display", "display", "preferences-desktop-screensaver"]),
+    "multimedia-volume-control": ("#ff8f6b", "#d94a62", SOUNDG, ["audio-volume-high", "preferences-desktop-sound", "audio-card"]),
+    "preferences-desktop-keyboard": ("#9aa5b4", "#4f5a69", KEYBG, ["input-keyboard", "preferences-desktop-peripherals", "input-mouse"]),
+    "system-users": ("#c48bff", "#7a45d6", USERSG, ["preferences-system-users", "user-info", "system-config-users"]),
     # name: (top, bottom, glyph, aliases)
     "utilities-terminal": ("#465263", "#1c222b", TERMINAL,
                            ["terminal", "yadw-term", "Yadw-term", "st", "xterm", "org.gnome.Terminal", "utilities-x-terminal"]),

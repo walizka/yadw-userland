@@ -1,0 +1,57 @@
+#!/bin/sh
+# yadw-admin: the system changes System Settings may make, run as root through doas
+# (/usr/local/etc/doas.conf lets the wheel group run this script, and only this script, without a password).
+# Every value is checked against a fixed pattern or list before anything is changed.
+#
+#   yadw-admin resolution WxH|auto      screen size from the next start (UEFI framebuffer)
+#   yadw-admin timezone Area/City       e.g. Europe/Warsaw
+#   yadw-admin ntp on|off               set the time from the internet
+#   yadw-admin autologin USER|off       log in without the login screen
+#   yadw-admin sound N                  the default sound card (pcmN)
+#   yadw-admin hostname NAME
+#   yadw-admin password USER            set a first password for USER (only the user themself, only when
+#                                       the account has none yet; exits 3 when it has one: use passwd)
+set -eu
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+die() { echo "yadw-admin: $*" >&2; exit 1; }
+[ $# -eq 2 ] || die "usage: yadw-admin what value"
+v=$2
+case $1 in
+resolution)
+    if [ "$v" = auto ]; then sysrc -f /boot/loader.conf -x efi_max_resolution 2>/dev/null || true
+    else
+        echo "$v" | grep -Eq '^[0-9]{3,4}x[0-9]{3,4}$' || die "bad size: $v"
+        sysrc -f /boot/loader.conf efi_max_resolution="$v" >/dev/null
+    fi ;;
+timezone)
+    echo "$v" | grep -Eq '^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$' || die "bad zone: $v"
+    [ -f "/usr/share/zoneinfo/$v" ] || die "no zone $v"
+    cp "/usr/share/zoneinfo/$v" /etc/localtime
+    echo "$v" > /var/db/zoneinfo ;;
+ntp)
+    case $v in
+    on) sysrc ntpd_enable=YES ntpd_sync_on_start=YES >/dev/null; service ntpd restart >/dev/null 2>&1 || true ;;
+    off) sysrc ntpd_enable=NO >/dev/null; service ntpd onestop >/dev/null 2>&1 || true ;;
+    *) die "ntp on|off" ;;
+    esac ;;
+autologin)
+    if [ "$v" = off ]; then sysrc yadw_login_autologin="" >/dev/null
+    else
+        pw usershow "$v" >/dev/null 2>&1 || die "no user $v"
+        sysrc yadw_login_autologin="$v" >/dev/null
+    fi ;;
+sound)
+    echo "$v" | grep -Eq '^[0-9]{1,2}$' || die "bad unit: $v"
+    sysctl hw.snd.default_unit="$v" >/dev/null
+    sysrc -f /etc/sysctl.conf hw.snd.default_unit="$v" >/dev/null ;;
+hostname)
+    echo "$v" | grep -Eq '^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$' || die "bad name: $v"
+    sysrc hostname="$v" >/dev/null
+    hostname "$v" ;;
+password)
+    [ "$v" = "${DOAS_USER:-}" ] || die "only for your own account"
+    h=$(pw usershow "$v" | cut -d: -f2)
+    [ "$h" = "*" ] || exit 3
+    passwd "$v" ;;
+*) die "unknown: $1" ;;
+esac
